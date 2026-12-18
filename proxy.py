@@ -31,8 +31,14 @@ PORT = int(os.environ.get("PROXY_PORT", "9526"))
 HOP_BY_HOP = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade",
-    "content-length", "content-type",
+    "content-length",
 })
+
+# Skipped when copying upstream response headers: the body was already
+# decompressed by httpx, so stale length/encoding would corrupt the reply.
+RESPONSE_SKIP = HOP_BY_HOP | {"content-encoding"}
+
+HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
 
 DSML_BAR = chr(0xFF5C)
 DSML_OPEN = "<" + DSML_BAR + "DSML" + DSML_BAR + "tool_calls>"
@@ -114,15 +120,15 @@ def normalize_raw_tool_calls(text):
     text = _normalize_dsml_bars(text)
     # Format 1: <DSML>tool_calls> (DSML pseudo-namespace without bars)
     if "<DSML>tool_calls>" in text:
-        text = text.replace("<DSML>tool_calls>", "<" + bar + "DSML" + bar + "tool_calls>", 1)
+        text = text.replace("<DSML>tool_calls>", "<" + bar + "DSML" + bar + "tool_calls>")
         text = re.sub(r'</DSML[:\s]+tool_calls\s*>', "</" + bar + "DSML" + bar + "tool_calls>", text)
         text = re.sub(r'<DSML[:\s]+(invoke)\s+', "<" + bar + "DSML" + bar + r"\1 ", text)
         text = re.sub(r'<DSML[:\s]+(parameter)\s+', "<" + bar + "DSML" + bar + r"\1 ", text)
         text = re.sub(r'</DSML[:\s]+(invoke|parameter)\s*>', "</" + bar + "DSML" + bar + r"\1>", text)
     # Format 2: <tool_calls> (bare XML, no DSML prefix)
     elif "<tool_calls>" in text and "</tool_calls>" in text:
-        text = text.replace("<tool_calls>", "<" + bar + "DSML" + bar + "tool_calls>", 1)
-        text = text.replace("</tool_calls>", "</" + bar + "DSML" + bar + "tool_calls>", 1)
+        text = text.replace("<tool_calls>", "<" + bar + "DSML" + bar + "tool_calls>")
+        text = text.replace("</tool_calls>", "</" + bar + "DSML" + bar + "tool_calls>")
         text = re.sub(r'<invoke\s+', "<" + bar + "DSML" + bar + "invoke ", text)
         text = re.sub(r'</invoke\s*>', "</" + bar + "DSML" + bar + "invoke>", text)
         text = re.sub(r'<parameter\s+', "<" + bar + "DSML" + bar + "parameter ", text)
@@ -134,6 +140,10 @@ app = FastAPI()
 
 def strip_hop_by_hop_headers(headers):
     return {k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP}
+
+
+def upstream_response_headers(resp):
+    return {k: v for k, v in resp.headers.items() if k.lower() not in RESPONSE_SKIP}
 
 
 def normalize_arg_value(val):
@@ -161,6 +171,11 @@ def make_tool_call(name, arguments, call_id=None):
 
 
 def _normalize_dsml_bars(text):
+    # DeepSeek V4 style: double bars and/or "calls" instead of "tool_calls"
+    def _v4(m):
+        return ("</" if m.group(0).startswith("</") else "<") \
+            + DSML_BAR + "DSML" + DSML_BAR + "tool_calls>"
+    text = re.sub(r"</?(?:[\uff5c|]{2}|[\uff5c|])\s*DSML[\uff5c|]{1,2}\s*(?:tool_)?calls\s*>", _v4, text)
     return (
         text.replace(DSML_OPEN_ALT, DSML_OPEN)
         .replace(DSML_CLOSE_ALT, DSML_CLOSE)
@@ -288,6 +303,15 @@ def parse_qwen_xml_tool_calls(text):
                 fn_name,
                 json.dumps(params, ensure_ascii=False)
             ))
+            continue
+        # Format C: {"name": "fn", "arguments": {...}} (Qwen JSON variant)
+        try:
+            obj = json.loads(block)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+            args = obj.get("arguments", obj.get("parameters", obj.get("input", {})))
+            results.append(make_tool_call(obj["name"], args))
     return results
 
 
@@ -457,10 +481,9 @@ def _disable_responses_reasoning_merge(payload):
 
 
 def sse_json(line):
-    prefix = "data: "
-    if not line.startswith(prefix):
+    if not line.startswith("data:"):
         return None
-    payload = line[len(prefix):]
+    payload = line[len("data:"):].lstrip()
     if payload.strip() == "[DONE]":
         return {"done": True}
     try:
@@ -471,7 +494,7 @@ def sse_json(line):
 
 def build_stream_tool_call_chunks(tool_calls, chunk_id, model):
     chunks = []
-    for tc in tool_calls:
+    for tc_index, tc in enumerate(tool_calls):
         tc_id = tc["id"]
         fn = tc["function"]
         chunks.append({
@@ -481,7 +504,7 @@ def build_stream_tool_call_chunks(tool_calls, chunk_id, model):
             "choices": [{
                 "index": 0,
                 "delta": {"tool_calls": [{
-                    "index": 0,
+                    "index": tc_index,
                     "id": tc_id,
                     "type": "function",
                     "function": {"name": fn["name"], "arguments": ""},
@@ -499,7 +522,7 @@ def build_stream_tool_call_chunks(tool_calls, chunk_id, model):
                 "choices": [{
                     "index": 0,
                     "delta": {"tool_calls": [{
-                        "index": 0,
+                        "index": tc_index,
                         "function": {"arguments": args[i:i + chunk_size]},
                     }]},
                     "finish_reason": None,
@@ -531,15 +554,21 @@ def _find_dsml_start(text):
     return find_raw_tool_start(text)
 
 
-async def stream_with_sections(upstream_req, forwarded_for=""):
+async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None, user_agent=None):
     chunk_id = "chatcmpl-" + uuid.uuid4().hex[:12]
     model = upstream_req.get("model", "deepseek")
 
     req_headers = {"Accept": "text/event-stream"}
+    # Forward client auth/UA — secured backends (e.g. DeepSeek API bridges)
+    # return 403 if these are dropped.
+    if auth_header:
+        req_headers["Authorization"] = auth_header
+    if user_agent:
+        req_headers["User-Agent"] = user_agent
     if forwarded_for:
         req_headers["x-forwarded-for"] = forwarded_for
 
-    client = httpx.AsyncClient(timeout=None)
+    client = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
     try:
         resp = await client.send(
             client.build_request(
@@ -639,6 +668,9 @@ async def stream_with_sections(upstream_req, forwarded_for=""):
                                 yield "data: " + json.dumps(tc) + "\n\n"
                         else:
                             log.warning("parse_raw_tool_calls returned empty for DSML block")
+                        # Terminate with [DONE] — without it OpenCode treats the
+                        # dropped stream as an error and retries infinitely.
+                        yield "data: [DONE]\n\n"
                         return
                     continue
 
@@ -731,23 +763,26 @@ async def proxy(request: Request):
 
     if stream:
         if j is None:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
                 r = await client.post(
                     UPSTREAM + "/v1/chat/completions",
                     content=body_bytes,
                     headers=upstream_headers,
-                    timeout=None,
                 )
-            return Response(content=r.content, status_code=r.status_code, headers=dict(r.headers))
+            return Response(content=r.content, status_code=r.status_code, headers=upstream_response_headers(r))
         log.info("RESPONSE: streaming via stream_with_sections")
-        return await stream_with_sections(j, client_host)
+        return await stream_with_sections(
+            j,
+            client_host,
+            auth_header=upstream_headers.get("authorization"),
+            user_agent=upstream_headers.get("user-agent"),
+        )
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
         upstream_resp = await client.post(
             UPSTREAM + "/v1/chat/completions",
             json=j if j is not None else json.loads(body_bytes),
             headers=upstream_headers,
-            timeout=None,
         )
 
     try:
@@ -764,7 +799,7 @@ async def proxy(request: Request):
         return JSONResponse(content=result, status_code=upstream_resp.status_code)
     except Exception as e:
         log.info("RESPONSE: non-stream error=%s, raw_len=%d", e, len(upstream_resp.content))
-        return Response(content=upstream_resp.content, status_code=upstream_resp.status_code, headers=dict(upstream_resp.headers))
+        return Response(content=upstream_resp.content, status_code=upstream_resp.status_code, headers=upstream_response_headers(upstream_resp))
 
 
 @app.get("/v1/models")
