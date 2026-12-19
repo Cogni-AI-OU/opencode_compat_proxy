@@ -571,6 +571,28 @@ def _find_dsml_start(text):
     return find_raw_tool_start(text)
 
 
+def _marker_candidate_start(text):
+    """Start offset of the earliest DSML marker (complete or partial tail).
+
+    Everything before this offset is safe to emit as content.
+    """
+    norm = _normalize_dsml_bars(text)
+    best = len(norm)
+    for marker in RAW_TOOL_FRAGMENT_MARKERS:
+        i = norm.find(marker)
+        if i != -1 and i < best:
+            best = i
+    tail = norm[-64:]
+    for marker in RAW_TOOL_FRAGMENT_MARKERS:
+        for size in range(min(len(marker) - 1, len(tail)), 2, -1):
+            if marker.startswith(tail[-size:]):
+                cand = len(norm) - size
+                if cand < best:
+                    best = cand
+                break
+    return min(best, len(text))
+
+
 async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None, user_agent=None):
     chunk_id = "chatcmpl-" + uuid.uuid4().hex[:12]
     model = upstream_req.get("model", "deepseek")
@@ -615,8 +637,6 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
     async def generate():
         nonlocal chunk_id, model
         buffer = ""
-        unflushed_text = ""
-        pending = []
         dsml_mode = False
         emitted = 0        # chars of `buffer` already forwarded as content
         sent_finish = False  # a finish_reason chunk was actually forwarded
@@ -666,28 +686,30 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
 
                 reasoning = delta.get("reasoning", "") or delta.get("reasoning_content", "")
                 text = delta.get("content", "") or ""
+                combined = reasoning + text
 
-                # Reasoning passes through natively (no tag wrapping, no
-                # buffering): clients collapse the reasoning field themselves.
-                if reasoning:
-                    yield raw_line + "\n\n"
-                    continue
-
-                if not text:
+                if not combined:
                     if not dsml_mode:
                         if is_finish:
                             sent_finish = True
                         yield raw_line + "\n\n"
                     continue
 
-                buffer += text
+                buffer += combined
+
+                if not dsml_mode and has_any_dsml_prefix(buffer):
+                    dsml_mode = True
+                    safe = _marker_candidate_start(buffer)
+                    if safe > emitted:
+                        yield _make_content_sse(chunk_id, model, buffer[emitted:safe])
+                        emitted = safe
 
                 if dsml_mode:
                     if has_complete_raw_tool_block(buffer):
                         idx = _find_dsml_start(buffer)
                         if idx > emitted:
                             yield _make_content_sse(chunk_id, model, buffer[emitted:idx])
-                            emitted = idx
+                        emitted = max(emitted, idx)
                         tcs = parse_raw_tool_calls(normalize_raw_tool_calls(buffer))
                         if tcs:
                             for tc in build_stream_tool_call_chunks(tcs, chunk_id, model):
@@ -704,44 +726,20 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                             yield _make_content_sse(chunk_id, model, buffer[emitted:])
                         buffer = ""
                         emitted = 0
-                        unflushed_text = ""
-                        pending = []
                         dsml_mode = False
                     continue
 
-                if has_any_dsml_prefix(buffer):
-                    dsml_mode = True
-                    for p in pending:
-                        yield _make_content_sse(chunk_id, model, p)
-                    pending.clear()
-                    if unflushed_text:
-                        yield _make_content_sse(chunk_id, model, unflushed_text)
-                        unflushed_text = ""
-                    emitted = len(buffer)
-                    continue
-
-                unflushed_text += text
-                while len(unflushed_text) >= SECTION_SIZE:
-                    piece = unflushed_text[:SECTION_SIZE]
-                    unflushed_text = unflushed_text[SECTION_SIZE:]
-                    pending.append(piece)
-                    if len(pending) > GUARD_SECTIONS:
-                        out = pending.pop(0)
-                        yield _make_content_sse(chunk_id, model, out)
-                        emitted += len(out)
+                if is_finish:
+                    sent_finish = True
+                yield raw_line + "\n\n"
+                emitted = len(buffer)
 
             # Stream ended
-            if dsml_mode:
+            if dsml_mode and emitted < len(buffer):
                 # Marker seen but block never completed: flush the rest as
                 # content rather than dropping it.
-                if emitted < len(buffer):
-                    yield _make_content_sse(chunk_id, model, buffer[emitted:])
-                    emitted = len(buffer)
-            else:
-                for s in pending:
-                    yield _make_content_sse(chunk_id, model, s)
-                if unflushed_text:
-                    yield _make_content_sse(chunk_id, model, unflushed_text)
+                yield _make_content_sse(chunk_id, model, buffer[emitted:])
+                emitted = len(buffer)
 
             if not sent_finish:
                 yield "data: " + json.dumps({

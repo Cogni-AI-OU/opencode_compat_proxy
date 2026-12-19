@@ -380,3 +380,48 @@ def test_models_list_forwards_auth(monkeypatch):
     resp = asyncio.run(proxy.models_list(req))
     assert resp.status_code == 200
     assert c.headers.get('Authorization') == 'Bearer tok'
+
+
+def test_stream_dsml_in_reasoning_converts(monkeypatch):
+    lines = [
+        reasoning_line('thinking ' + dsml_open()),
+        reasoning_line('<name>ls</name><parameters>{}</parameters>'),
+        reasoning_line(dsml_close()),
+    ]
+    req = {'model': 'm', 'tools': TOOLS}
+    out, fake = collect(monkeypatch, lines, req)
+    evs = events(out)
+    assert any('tool_calls' in (c.get('delta') or {})
+               for e in evs if isinstance(e, dict)
+               for c in e.get('choices', []))
+    assert 'thinking ' in content_text(evs)
+    assert evs[-1] == '[DONE]'
+
+
+def test_stream_prefix_and_marker_same_chunk(monkeypatch):
+    lines = [
+        content_line('Working. ' + dsml_open()),
+        content_line('<name>ls</name><parameters>{}</parameters>'),
+        content_line(dsml_close()),
+    ]
+    req = {'model': 'm', 'tools': TOOLS}
+    out, fake = collect(monkeypatch, lines, req)
+    evs = events(out)
+    assert content_text(evs) == 'Working. '
+    assert any('tool_calls' in (c.get('delta') or {})
+               for e in evs if isinstance(e, dict)
+               for c in e.get('choices', []))
+
+
+def test_stream_whole_block_one_chunk(monkeypatch):
+    block = (dsml_open() + '<name>ls</name><parameters>{}</parameters>'
+             + dsml_close())
+    lines = [content_line('Working. ' + block)]
+    req = {'model': 'm', 'tools': TOOLS}
+    out, fake = collect(monkeypatch, lines, req)
+    evs = events(out)
+    assert content_text(evs) == 'Working. '
+    assert any('tool_calls' in (c.get('delta') or {})
+               for e in evs if isinstance(e, dict)
+               for c in e.get('choices', []))
+    assert evs[-1] == '[DONE]'
