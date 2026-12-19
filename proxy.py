@@ -137,6 +137,14 @@ def normalize_raw_tool_calls(text):
 
 app = FastAPI()
 
+# Shared client with connection pooling; closed on shutdown.
+HTTP_CLIENT = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
+
+
+@app.on_event("shutdown")
+async def _shutdown():
+    await HTTP_CLIENT.aclose()
+
 
 def strip_hop_by_hop_headers(headers):
     return {k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP}
@@ -337,13 +345,13 @@ def collect_text_fields(delta):
     return "".join(parts)
 
 
-def convert_non_streaming_response(body):
+def convert_non_streaming_response(body, convert=True):
     msg = body.get("choices", [{}])[0].get("message", {})
     content = msg.get("content", "") or ""
     tool_calls = msg.get("tool_calls")
     if tool_calls:
         log.info("Upstream already has tool_calls: %s", json.dumps(tool_calls, ensure_ascii=False)[:500])
-    if not tool_calls and content:
+    if not tool_calls and content and convert:
         if DSML_CLOSE in content or "</tool_calls>" in content or "</tool_call>" in content:
             log.info("Raw tool close tag found in content (len=%d): %s", len(content), content[:500])
         if has_complete_raw_tool_block(content):
@@ -546,7 +554,7 @@ def _make_content_sse(chunk_id, model, text):
         "id": chunk_id,
         "object": "chat.completion.chunk",
         "model": model,
-        "choices": [{"index": 0, "delta": {"content": text, "tool_calls": []}}],
+        "choices": [{"index": 0, "delta": {"content": text}}],
     }, ensure_ascii=False) + "\n\n"
 
 
@@ -557,6 +565,10 @@ def _find_dsml_start(text):
 async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None, user_agent=None):
     chunk_id = "chatcmpl-" + uuid.uuid4().hex[:12]
     model = upstream_req.get("model", "deepseek")
+    # Only intercept/convert when tools are actually offered: without this
+    # guard, DSML markup merely *quoted* in ordinary content (e.g. discussing
+    # this proxy) is mistaken for a real tool call and truncates the stream.
+    convert_tools = bool(upstream_req.get("tools"))
 
     req_headers = {"Accept": "text/event-stream"}
     # Forward client auth/UA — secured backends (e.g. DeepSeek API bridges)
@@ -597,8 +609,8 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
         unflushed_text = ""
         pending = []
         dsml_mode = False
-        content_collected = False
-        thinking_state = 0  # 0: not started, 1: thinking, 2: finished
+        emitted = 0        # chars of `buffer` already forwarded as content
+        sent_finish = False  # a finish_reason chunk was actually forwarded
 
         try:
             async for raw_line in resp.aiter_lines():
@@ -612,66 +624,80 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                 if ev.get("done"):
                     continue
 
-                choices = ev.get("choices", [])
-                if not choices:
-                    continue
-
-                delta = choices[0].get("delta", {})
-
                 if ev.get("id"):
                     chunk_id = ev["id"]
                 if ev.get("model"):
                     model = ev["model"]
 
+                # No tools offered -> nothing to convert: pass every chunk
+                # through untouched (markup quoted in ordinary content must
+                # never be mistaken for a tool call).
+                if not convert_tools:
+                    choices = ev.get("choices") or []
+                    if choices and choices[0].get("finish_reason") is not None:
+                        sent_finish = True
+                    yield raw_line + "\n\n"
+                    continue
+
+                choices = ev.get("choices", [])
+                if not choices:
+                    # usage / metadata chunk
+                    yield raw_line + "\n\n"
+                    continue
+
+                delta = choices[0].get("delta", {})
+
+                is_finish = choices[0].get("finish_reason") is not None
+
                 if "role" in delta:
+                    if is_finish:
+                        sent_finish = True
                     yield raw_line + "\n\n"
                     continue
 
                 reasoning = delta.get("reasoning", "") or delta.get("reasoning_content", "")
-                text = delta.get("content", "")
+                text = delta.get("content", "") or ""
 
-                is_reason = bool(reasoning)
-                raw_chunk_text = reasoning if is_reason else text
-                if not raw_chunk_text:
-                    if not reasoning and not dsml_mode:
+                # Reasoning passes through natively (no tag wrapping, no
+                # buffering): clients collapse the reasoning field themselves.
+                if reasoning:
+                    yield raw_line + "\n\n"
+                    continue
+
+                if not text:
+                    if not dsml_mode:
+                        if is_finish:
+                            sent_finish = True
                         yield raw_line + "\n\n"
                     continue
 
-                # Format chunk with think tags if transitioning
-                chunk_text = ""
-                if is_reason:
-                    if thinking_state == 0:
-                        chunk_text += "<think>\n"
-                        thinking_state = 1
-                    chunk_text += raw_chunk_text
-                else:
-                    if thinking_state == 1:
-                        chunk_text += "\n</think>\n"
-                        thinking_state = 2
-                    chunk_text += raw_chunk_text
-
-                buffer += chunk_text
-                content_collected = True
+                buffer += text
 
                 if dsml_mode:
                     if has_complete_raw_tool_block(buffer):
                         idx = _find_dsml_start(buffer)
-                        if idx > 0:
-                            prefix = buffer[:idx]
-                            if thinking_state == 1:
-                                prefix += "\n</think>\n"
-                                thinking_state = 2
-                            yield _make_content_sse(chunk_id, model, prefix)
+                        if idx > emitted:
+                            yield _make_content_sse(chunk_id, model, buffer[emitted:idx])
+                            emitted = idx
                         tcs = parse_raw_tool_calls(normalize_raw_tool_calls(buffer))
                         if tcs:
                             for tc in build_stream_tool_call_chunks(tcs, chunk_id, model):
                                 yield "data: " + json.dumps(tc) + "\n\n"
-                        else:
-                            log.warning("parse_raw_tool_calls returned empty for DSML block")
-                        # Terminate with [DONE] — without it OpenCode treats the
-                        # dropped stream as an error and retries infinitely.
-                        yield "data: [DONE]\n\n"
-                        return
+                            # Terminate with [DONE] — without it OpenCode treats
+                            # the dropped stream as an error and retries forever.
+                            yield "data: [DONE]\n\n"
+                            return
+                        # False positive: marker-shaped text that parses to
+                        # nothing (e.g. markup quoted in prose). Flush it as
+                        # content and keep streaming instead of cutting off.
+                        log.warning("complete raw tool block parsed empty; falling back to content")
+                        if emitted < len(buffer):
+                            yield _make_content_sse(chunk_id, model, buffer[emitted:])
+                        buffer = ""
+                        emitted = 0
+                        unflushed_text = ""
+                        pending = []
+                        dsml_mode = False
                     continue
 
                 if has_any_dsml_prefix(buffer):
@@ -682,39 +708,39 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                     if unflushed_text:
                         yield _make_content_sse(chunk_id, model, unflushed_text)
                         unflushed_text = ""
+                    emitted = len(buffer)
                     continue
 
-                unflushed_text += chunk_text
+                unflushed_text += text
                 while len(unflushed_text) >= SECTION_SIZE:
-                    pending.append(unflushed_text[:SECTION_SIZE])
+                    piece = unflushed_text[:SECTION_SIZE]
                     unflushed_text = unflushed_text[SECTION_SIZE:]
+                    pending.append(piece)
                     if len(pending) > GUARD_SECTIONS:
-                        yield _make_content_sse(chunk_id, model, pending.pop(0))
+                        out = pending.pop(0)
+                        yield _make_content_sse(chunk_id, model, out)
+                        emitted += len(out)
 
             # Stream ended
-            if thinking_state == 1:
-                unflushed_text += "\n</think>\n"
-                thinking_state = 2
-
             if dsml_mode:
-                if content_collected:
-                    idx = _find_dsml_start(buffer)
-                    if idx > 0:
-                        yield _make_content_sse(chunk_id, model, buffer[:idx])
-                    if not has_complete_raw_tool_block(buffer) and idx < len(buffer):
-                        yield _make_content_sse(chunk_id, model, buffer[idx:])
+                # Marker seen but block never completed: flush the rest as
+                # content rather than dropping it.
+                if emitted < len(buffer):
+                    yield _make_content_sse(chunk_id, model, buffer[emitted:])
+                    emitted = len(buffer)
             else:
                 for s in pending:
                     yield _make_content_sse(chunk_id, model, s)
                 if unflushed_text:
                     yield _make_content_sse(chunk_id, model, unflushed_text)
 
-            yield "data: " + json.dumps({
-                "id": chunk_id,
-                "object": "chat.completion.chunk",
-                "model": model,
-                "choices": [{"index": 0, "delta": {"content": "", "tool_calls": []}, "finish_reason": "stop"}],
-            }) + "\n\n"
+            if not sent_finish:
+                yield "data: " + json.dumps({
+                    "id": chunk_id,
+                    "object": "chat.completion.chunk",
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}],
+                }) + "\n\n"
             yield "data: [DONE]\n\n"
         finally:
             await resp.aclose()
@@ -787,7 +813,9 @@ async def proxy(request: Request):
 
     try:
         result = upstream_resp.json()
-        result = convert_non_streaming_response(result)
+        result = convert_non_streaming_response(
+            result, convert=(j is None) or bool(j.get("tools"))
+        )
         msg = result.get("choices", [{}])[0].get("message", {})
         finish = result.get("choices", [{}])[0].get("finish_reason", "?")
         content_preview = (msg.get("content") or "")[:200].replace("\n", "\\n")
@@ -803,11 +831,16 @@ async def proxy(request: Request):
 
 
 @app.get("/v1/models")
-async def models_list():
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(UPSTREAM + "/v1/models", timeout=None)
-    log.info("MODELS: %d models returned", len(resp.json().get("data", [])))
-    return JSONResponse(content=resp.json(), status_code=resp.status_code)
+async def models_list(request: Request):
+    headers = strip_hop_by_hop_headers(dict(request.headers))
+    headers.pop("host", None)
+    resp = await HTTP_CLIENT.get(UPSTREAM + "/v1/models", headers=headers)
+    try:
+        data = resp.json()
+        log.info("MODELS: %d models returned", len(data.get("data", [])))
+        return JSONResponse(content=data, status_code=resp.status_code)
+    except (json.JSONDecodeError, ValueError):
+        return Response(content=resp.content, status_code=resp.status_code, headers=upstream_response_headers(resp))
 
 
 
@@ -823,17 +856,15 @@ async def catch_all_proxy(request: Request, path: str):
     client_host = request.client.host if request.client else "unknown"
     if not upstream_headers.get("x-forwarded-for"):
         upstream_headers["x-forwarded-for"] = client_host
-    async with httpx.AsyncClient() as client:
-        resp = await client.request(
-            request.method,
-            UPSTREAM + "/" + path,
-            headers=upstream_headers,
-            content=body_bytes,
-            timeout=None,
-        )
+    resp = await HTTP_CLIENT.request(
+        request.method,
+        UPSTREAM + "/" + path,
+        headers=upstream_headers,
+        content=body_bytes,
+    )
     log.info("CATCH-ALL %s /%s -> %d (len=%d)", request.method, path,
              resp.status_code, len(resp.content))
-    return Response(content=resp.content, status_code=resp.status_code, headers=dict(resp.headers))
+    return Response(content=resp.content, status_code=resp.status_code, headers=upstream_response_headers(resp))
 
 
 if __name__ == "__main__":
