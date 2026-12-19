@@ -389,6 +389,52 @@ def _strip_internal_artifacts_from_history_text(text):
     return cleaned
 
 
+_DEGEN_LT_RUN_RE = re.compile(r"(?:<[ \t\r\n]*){20,}")
+_GARBLED_CLOSE_TAG_RE = re.compile(r"</[^\x00-\x7F]{1,8}>")
+
+
+def _strip_degenerate_repetition(text):
+    """Remove sampling-collapse runs (many lone '<' chars, garbled close tags)."""
+    if not isinstance(text, str) or "<" not in text:
+        return text
+    cleaned = _GARBLED_CLOSE_TAG_RE.sub("", text)
+    cleaned = _DEGEN_LT_RUN_RE.sub("", cleaned)
+    return cleaned
+
+
+def _sanitize_degenerate_repetition_history(payload):
+    """Strip degenerate repetition from history so the model stops echoing it."""
+    if not isinstance(payload, dict):
+        return
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return
+    changed = 0
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        for key in ("content", "reasoning_content", "reasoning"):
+            val = message.get(key)
+            if isinstance(val, str):
+                cleaned = _strip_degenerate_repetition(val)
+                if cleaned != val:
+                    message[key] = cleaned
+                    changed += 1
+            elif isinstance(val, list):
+                for part in val:
+                    if not isinstance(part, dict):
+                        continue
+                    for tk in ("text", "input_text"):
+                        s = part.get(tk)
+                        if isinstance(s, str):
+                            cleaned = _strip_degenerate_repetition(s)
+                            if cleaned != s:
+                                part[tk] = cleaned
+                                changed += 1
+    if changed:
+        log.warning("stripped degenerate repetition from history fields=%s", changed)
+
+
 def _sanitize_content_text_parts(content):
     if isinstance(content, str):
         cleaned = _strip_internal_artifacts_from_history_text(content)
@@ -838,6 +884,7 @@ async def proxy(request: Request):
         j = json.loads(body_bytes)
         if j:
             _sanitize_chat_internal_artifact_history(j)
+            _sanitize_degenerate_repetition_history(j)
             _normalize_assistant_messages(j.get("messages"))
             _drop_empty_tools(j)
             _disable_responses_reasoning_merge(j)

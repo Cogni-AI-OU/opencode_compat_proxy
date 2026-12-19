@@ -539,3 +539,23 @@ def test_stream_connect_failure_returns_502_with_type(monkeypatch):
     resp = asyncio.run(proxy.stream_with_sections({'model': 'm'}))
     assert resp.status_code == 502
     assert b'ConnectTimeout' in resp.body
+
+
+def test_strip_degenerate_repetition():
+    bad = 'normal thinking' + ('<\n\n' * 30) + '</乱码>'
+    cleaned = proxy._strip_degenerate_repetition(bad)
+    assert cleaned == 'normal thinking'
+    good = 'a < b and x < y, and <div>text</div>'
+    assert proxy._strip_degenerate_repetition(good) == good
+
+
+def test_sanitize_degenerate_repetition_history():
+    payload = {'messages': [
+        {'role': 'assistant', 'content': 'ok',
+         'reasoning_content': 'thought' + ('<\n' * 40)},
+        {'role': 'assistant',
+         'content': [{'type': 'text', 'text': 'ans' + ('<\n\n' * 25)}]},
+    ]}
+    proxy._sanitize_degenerate_repetition_history(payload)
+    assert payload['messages'][0]['reasoning_content'] == 'thought'
+    assert payload['messages'][1]['content'][0]['text'] == 'ans'
