@@ -491,7 +491,45 @@ def test_stream_native_tool_call_after_partial_marker(monkeypatch):
     assert evs[-1] == '[DONE]'
 
 
-def test_parse_bare_terminal_readonly():
+def test_parse_function_calls_invoke():
+    # Mirrors a real leaked block: <function_calls> wrapped invoke with
+    # read-only command, written inside thinking as plain text
+    text = (
+        'I will run the check now.\n'
+        '<function_calls>\n'
+        '<invoke name="terminal">\n'
+        '<parameter name="cd">/tmp/proj</parameter>\n'
+        '<parameter name="command">gofmt -l .; go vet ./... && echo "vet ok" | tail -6</parameter>\n'
+        '<parameter name="timeout_ms">240000</parameter>\n'
+        '</invoke>\n'
+        '</function_calls>'
+    )
+    assert proxy.has_complete_raw_tool_block(text)
+    assert proxy.has_any_dsml_prefix(text)
+    tcs = proxy.parse_raw_tool_calls(text)
+    assert tcs[0]['function']['name'] == 'terminal'
+    args = json.loads(tcs[0]['function']['arguments'])
+    assert args['cd'] == '/tmp/proj'
+    assert 'go vet' in args['command']
+    assert args['timeout_ms'] == '240000'
+
+
+def test_stream_function_calls_invoke(monkeypatch):
+    lines = [
+        reasoning_line('Let me run the tests now.'),
+        reasoning_line('<function_calls>\n<invoke name="terminal">'),
+        reasoning_line('<parameter name="command">ls -la; echo done</parameter>'),
+        reasoning_line('<parameter name="cd">/tmp</parameter>'),
+        reasoning_line('</invoke>\n</function_calls>'),
+    ]
+    req = {'model': 'm', 'tools': TOOLS}
+    out, fake = collect(monkeypatch, lines, req)
+    evs = events(out)
+    assert any('tool_calls' in (c.get('delta') or {})
+               for e in evs if isinstance(e, dict)
+               for c in e.get('choices', []))
+    assert 'function_calls' not in content_text(evs)
+    assert evs[-1] == '[DONE]'
     # Mirrors a real malformed call from the sigil thread (read-only command)
     text = (
         'Let me run bench-compare.\n\n<\n\n<terminal>\n'
@@ -507,8 +545,22 @@ def test_parse_bare_terminal_readonly():
     assert 'sed -n' in args['command']
 
 
+def test_parse_bare_terminal_readonly():
+    text = (
+        'Let me run bench-compare.\n\n<\n\n<terminal>\n'
+        '<parameter name="command">cd /tmp/project && sed -n 205,270p AGENTS.md; ls -la</parameter>\n'
+        '<parameter name="cd">/tmp/project</parameter>\n'
+        '</terminal>'
+    )
+    assert proxy.has_complete_raw_tool_block(text)
+    tcs = proxy.parse_raw_tool_calls(text)
+    assert tcs[0]['function']['name'] == 'terminal'
+    args = json.loads(tcs[0]['function']['arguments'])
+    assert args['cd'] == '/tmp/project'
+    assert 'sed -n' in args['command']
+
+
 def test_stream_bare_terminal_readonly_with_garble(monkeypatch):
-    # Real pattern: stray < lines and garbled tokens around a bare <terminal>
     # block, emitted inside thinking
     lines = [
         reasoning_line('Now rewiring delta.\n'),

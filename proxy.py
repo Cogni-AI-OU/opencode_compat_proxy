@@ -231,6 +231,8 @@ def has_complete_raw_tool_block(text):
         return True
     if _BARE_CALL_RE.search(text):
         return True
+    if _FC_CALL_RE.search(text):
+        return True
     return False
 
 
@@ -263,6 +265,8 @@ def has_any_dsml_prefix(text):
         return False
     text = _normalize_dsml_bars(text)
     if _BARE_START_RE.search(text):
+        return True
+    if _FC_START_RE.search(text):
         return True
     for marker in RAW_TOOL_FRAGMENT_MARKERS:
         if marker in text:
@@ -377,6 +381,43 @@ def parse_bare_xml_tool_calls(text):
     return results
 
 
+# Anthropic/OpenAI-style XML calls emitted as plain text by some models:
+# <function_calls><invoke name="tool"><parameter name="k">v</parameter></invoke></function_calls>
+_FC_CALL_RE = re.compile(
+    r"<function_calls>\s*((?:<invoke\s+name=[\"'\u201c\u201d][^\"'\u201c\u201d]*[\"'\u201c\u201d][^>]*>.*?</invoke>\s*)+)</function_calls>",
+    re.DOTALL | re.IGNORECASE,
+)
+_FC_INVOKE_RE = re.compile(
+    r"<invoke\s+name=[\"'\u201c\u201d]([^\"'\u201c\u201d]*)[\"'\u201c\u201d][^>]*>(.*?)</invoke>",
+    re.DOTALL | re.IGNORECASE,
+)
+_FC_PARAM_RE = re.compile(
+    r"<parameter\s+name=[\"'\u201c\u201d]([^\"'\u201c\u201d]*)[\"'\u201c\u201d][^>]*>(.*?)</parameter>",
+    re.DOTALL | re.IGNORECASE,
+)
+_FC_START_RE = re.compile(r"<function_calls>\s*<invoke\b|<invoke\s+name=", re.IGNORECASE)
+
+
+def parse_function_calls_invokes(text):
+    results = []
+    for m in _FC_CALL_RE.finditer(text):
+        results.extend(_fc_invokes(m.group(1)))
+    if not results:
+        # tolerate unwrapped <invoke ...> blocks too
+        results.extend(_fc_invokes(text))
+    return results
+
+
+def _fc_invokes(block):
+    out = []
+    for inv in _FC_INVOKE_RE.finditer(block):
+        params = {}
+        for p in _FC_PARAM_RE.finditer(inv.group(2)):
+            params[p.group(1)] = p.group(2)
+        out.append(make_tool_call(inv.group(1), json.dumps(params, ensure_ascii=False)))
+    return out
+
+
 def parse_raw_tool_calls(text):
     tc = parse_dsml_tool_calls(text)
     if tc:
@@ -385,6 +426,9 @@ def parse_raw_tool_calls(text):
     if tc:
         return tc
     tc = parse_bare_xml_tool_calls(text)
+    if tc:
+        return tc
+    tc = parse_function_calls_invokes(text)
     if tc:
         return tc
     # tool block found but nothing parsed — log the block for debugging
@@ -703,6 +747,12 @@ def _find_open_marker_start(text):
     m = _BARE_START_RE.search(text)
     if m:
         starts.append(m.start())
+    m = re.search(r"<function_calls>", text, re.IGNORECASE)
+    if m:
+        starts.append(m.start())
+    m = _FC_INVOKE_RE.search(text)
+    if m:
+        starts.append(m.start())
     return min(starts) if starts else len(text)
 
 
@@ -716,6 +766,9 @@ def _marker_candidate_start(text):
     mb = _BARE_START_RE.search(norm)
     if mb and mb.start() < best:
         best = mb.start()
+    mf = _FC_START_RE.search(norm)
+    if mf and mf.start() < best:
+        best = mf.start()
     for marker in RAW_TOOL_FRAGMENT_MARKERS:
         i = norm.find(marker)
         if i != -1 and i < best:
