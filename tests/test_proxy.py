@@ -491,6 +491,85 @@ def test_stream_native_tool_call_after_partial_marker(monkeypatch):
     assert evs[-1] == '[DONE]'
 
 
+def test_parse_bare_terminal_readonly():
+    # Mirrors a real malformed call from the sigil thread (read-only command)
+    text = (
+        'Let me run bench-compare.\n\n<\n\n<terminal>\n'
+        '<parameter name="command">cd /tmp/project && sed -n 205,270p AGENTS.md; ls -la</parameter>\n'
+        '<parameter name="cd">/tmp/project</parameter>\n'
+        '</terminal>'
+    )
+    assert proxy.has_complete_raw_tool_block(text)
+    tcs = proxy.parse_raw_tool_calls(text)
+    assert tcs[0]['function']['name'] == 'terminal'
+    args = json.loads(tcs[0]['function']['arguments'])
+    assert args['cd'] == '/tmp/project'
+    assert 'sed -n' in args['command']
+
+
+def test_stream_bare_terminal_readonly_with_garble(monkeypatch):
+    # Real pattern: stray < lines and garbled tokens around a bare <terminal>
+    # block, emitted inside thinking
+    lines = [
+        reasoning_line('Now rewiring delta.\n'),
+        reasoning_line('<\n'),
+        reasoning_line('<terminal>\n'),
+        reasoning_line('<parameter name="command">ls -la; sed -n 1p AGENTS.md</parameter>\n'),
+        reasoning_line('<parameter name="cd">/tmp/project</parameter>\n'),
+        reasoning_line('</terminal>\n\n<\n'),
+    ]
+    req = {'model': 'm', 'tools': TOOLS}
+    out, fake = collect(monkeypatch, lines, req)
+    evs = events(out)
+    assert any('tool_calls' in (c.get('delta') or {})
+               for e in evs if isinstance(e, dict)
+               for c in e.get('choices', []))
+    args = None
+    for e in evs:
+        if isinstance(e, dict):
+            for c in e.get('choices', []):
+                tcs = (c.get('delta') or {}).get('tool_calls') or []
+                for tc in tcs:
+                    a = tc.get('function', {}).get('arguments')
+                    if a:
+                        args = (args or '') + a
+    assert args and 'ls -la' in args
+    assert evs[-1] == '[DONE]'
+
+
+def test_parse_bare_read_file_curly_quotes():
+    # Same bare shape with curly-quote attributes (seen in V4-style leaks)
+    q1, q2 = chr(0x201C), chr(0x201D)
+    text = (
+        'Let me check.\n'
+        '<read_file>\n'
+        '<parameter name=' + q1 + 'path' + q2 + '>' + '/tmp/a.txt' + '</parameter>\n'
+        '</read_file>'
+    )
+    assert proxy.has_complete_raw_tool_block(text)
+    tcs = proxy.parse_raw_tool_calls(text)
+    assert tcs[0]['function']['name'] == 'read_file'
+    assert json.loads(tcs[0]['function']['arguments']) == {'path': '/tmp/a.txt'}
+
+
+def test_stream_bare_read_file_curly_quotes(monkeypatch):
+    q1, q2 = chr(0x201C), chr(0x201D)
+    lines = [
+        reasoning_line('Let me find the mode names list.\n'),
+        reasoning_line('<\n'),
+        reasoning_line('<read_file>\n'),
+        reasoning_line('<parameter name=' + q1 + 'path' + q2 + '>/tmp/a.txt</parameter>\n'),
+        reasoning_line('</read_file>'),
+    ]
+    req = {'model': 'm', 'tools': TOOLS}
+    out, fake = collect(monkeypatch, lines, req)
+    evs = events(out)
+    assert any('tool_calls' in (c.get('delta') or {})
+               for e in evs if isinstance(e, dict)
+               for c in e.get('choices', []))
+    assert evs[-1] == '[DONE]'
+
+
 def test_stream_prefix_and_marker_same_chunk(monkeypatch):
     lines = [
         content_line('Working. ' + dsml_open()),
