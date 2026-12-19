@@ -572,6 +572,15 @@ def _make_content_sse(chunk_id, model, text):
     }, ensure_ascii=False) + "\n\n"
 
 
+def _make_delta_sse(chunk_id, model, delta):
+    return "data: " + json.dumps({
+        "id": chunk_id,
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{"index": 0, "delta": delta}],
+    }, ensure_ascii=False) + "\n\n"
+
+
 def _find_dsml_start(text):
     return find_raw_tool_start(text)
 
@@ -656,9 +665,33 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
     async def generate():
         nonlocal chunk_id, model
         buffer = ""
+        segments = []   # (start, end, is_reasoning, field) spans of `buffer`
         dsml_mode = False
         emitted = 0        # chars of `buffer` already forwarded as content
         sent_finish = False  # a finish_reason chunk was actually forwarded
+
+        def append_text(t, is_reason, field=None):
+            nonlocal buffer
+            start = len(buffer)
+            buffer += t
+            if segments and segments[-1][2] == is_reason and segments[-1][3] == field:
+                s0, _, k0, f0 = segments[-1]
+                segments[-1] = (s0, len(buffer), k0, f0)
+            else:
+                segments.append((start, len(buffer), is_reason, field))
+
+        def emit_slice(a, b):
+            out = []
+            for (s, e, is_reason, field) in segments:
+                lo, hi = max(a, s), min(b, e)
+                if lo >= hi:
+                    continue
+                piece = buffer[lo:hi]
+                if is_reason:
+                    out.append(_make_delta_sse(chunk_id, model, {field or "reasoning": piece}))
+                else:
+                    out.append(_make_content_sse(chunk_id, model, piece))
+            return out
 
         try:
             async for raw_line in resp.aiter_lines():
@@ -705,6 +738,7 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
 
                 reasoning = delta.get("reasoning", "") or delta.get("reasoning_content", "")
                 text = delta.get("content", "") or ""
+                r_field = "reasoning" if delta.get("reasoning") else "reasoning_content"
                 combined = reasoning + text
 
                 if not combined:
@@ -714,20 +748,25 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                         yield raw_line + "\n\n"
                     continue
 
-                buffer += combined
+                if reasoning:
+                    append_text(reasoning, True, r_field)
+                if text:
+                    append_text(text, False, None)
 
                 if not dsml_mode and has_any_dsml_prefix(buffer):
                     dsml_mode = True
                     safe = _marker_candidate_start(buffer)
                     if safe > emitted:
-                        yield _make_content_sse(chunk_id, model, buffer[emitted:safe])
+                        for part in emit_slice(emitted, safe):
+                            yield part
                         emitted = safe
 
                 if dsml_mode:
                     if has_complete_raw_tool_block(buffer):
                         idx = _find_open_marker_start(buffer)
                         if idx > emitted:
-                            yield _make_content_sse(chunk_id, model, buffer[emitted:idx])
+                            for part in emit_slice(emitted, idx):
+                                yield part
                         emitted = max(emitted, idx)
                         tcs = parse_raw_tool_calls(normalize_raw_tool_calls(buffer))
                         if tcs:
@@ -742,8 +781,10 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                         # content and keep streaming instead of cutting off.
                         log.warning("complete raw tool block parsed empty; falling back to content")
                         if emitted < len(buffer):
-                            yield _make_content_sse(chunk_id, model, buffer[emitted:])
+                            for part in emit_slice(emitted, len(buffer)):
+                                yield part
                         buffer = ""
+                        segments.clear()
                         emitted = 0
                         dsml_mode = False
                     continue
@@ -755,9 +796,9 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
 
             # Stream ended
             if dsml_mode and emitted < len(buffer):
-                # Marker seen but block never completed: flush the rest as
-                # content rather than dropping it.
-                yield _make_content_sse(chunk_id, model, buffer[emitted:])
+                # Marker seen but block never completed: flush the rest.
+                for part in emit_slice(emitted, len(buffer)):
+                    yield part
                 emitted = len(buffer)
 
             if not sent_finish:

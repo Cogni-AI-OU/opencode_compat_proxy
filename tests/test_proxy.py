@@ -409,7 +409,32 @@ def test_stream_dsml_in_reasoning_converts(monkeypatch):
     assert any('tool_calls' in (c.get('delta') or {})
                for e in evs if isinstance(e, dict)
                for c in e.get('choices', []))
-    assert 'thinking ' in content_text(evs)
+    rtext = ''.join(
+        (c.get('delta') or {}).get('reasoning', '') or (c.get('delta') or {}).get('reasoning_content', '')
+        for e in evs if isinstance(e, dict)
+        for c in e.get('choices', [])
+    )
+    assert 'thinking ' in rtext
+    assert 'thinking ' not in content_text(evs)
+    assert evs[-1] == '[DONE]'
+
+
+def test_stream_false_positive_keeps_reasoning_channel(monkeypatch):
+    lines = [
+        reasoning_line('secret thought ' + '<tool_call>'),
+        content_line(' and </tool_call> tail text'),
+    ]
+    req = {'model': 'm', 'tools': TOOLS}
+    out, fake = collect(monkeypatch, lines, req)
+    evs = events(out)
+    assert 'secret thought' not in content_text(evs)
+    rtext = ''.join(
+        (c.get('delta') or {}).get('reasoning', '') or (c.get('delta') or {}).get('reasoning_content', '')
+        for e in evs if isinstance(e, dict)
+        for c in e.get('choices', [])
+    )
+    assert 'secret thought' in rtext
+    assert 'tail text' in content_text(evs)
     assert evs[-1] == '[DONE]'
 
 
