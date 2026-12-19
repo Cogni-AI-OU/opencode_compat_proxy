@@ -6,6 +6,7 @@ OpenAI tool_calls format. Sits between opencode (port 9526) and
 llama.cpp (port 8000).
 """
 
+import asyncio
 import html
 import json
 import logging
@@ -38,7 +39,7 @@ HOP_BY_HOP = frozenset({
 # decompressed by httpx, so stale length/encoding would corrupt the reply.
 RESPONSE_SKIP = HOP_BY_HOP | {"content-encoding"}
 
-HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
+HTTP_TIMEOUT = httpx.Timeout(connect=30.0, read=600.0, write=60.0, pool=10.0)
 
 DSML_BAR = chr(0xFF5C)
 DSML_OPEN = "<" + DSML_BAR + "DSML" + DSML_BAR + "tool_calls>"
@@ -640,20 +641,33 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
         req_headers["x-forwarded-for"] = forwarded_for
 
     client = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
-    try:
-        resp = await client.send(
-            client.build_request(
-                "POST",
-                UPSTREAM + "/v1/chat/completions",
-                json=upstream_req,
-                headers=req_headers,
-            ),
-            stream=True,
-        )
-    except Exception as e:
+    resp = None
+    last_exc = None
+    for attempt in range(3):
+        try:
+            resp = await client.send(
+                client.build_request(
+                    "POST",
+                    UPSTREAM + "/v1/chat/completions",
+                    json=upstream_req,
+                    headers=req_headers,
+                ),
+                stream=True,
+            )
+            break
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as e:
+            last_exc = e
+            log.warning("Upstream attempt %d failed: %s: %s", attempt + 1, type(e).__name__, e)
+            if attempt < 2:
+                await asyncio.sleep(1)
+        except Exception as e:
+            last_exc = e
+            break
+    if resp is None:
         await client.aclose()
-        log.error("Failed to connect to upstream: %s", e)
-        return JSONResponse(status_code=500, content={"error": {"message": f"Failed to connect to upstream: {e}", "type": "proxy_error"}})
+        err = f"{type(last_exc).__name__}: {last_exc}" if last_exc else "unknown"
+        log.error("Failed to connect to upstream: %s", err)
+        return JSONResponse(status_code=502, content={"error": {"message": f"Failed to connect to upstream: {err}", "type": "proxy_error"}})
 
     if resp.status_code != 200:
         err_content = await resp.aread()

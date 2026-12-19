@@ -497,3 +497,45 @@ def test_stream_stray_close_fragment_before_real_block(monkeypatch):
     assert 'prose before block' in content_text(evs)
     assert '<' + BAR + 'DSML' not in content_text(evs)
     assert evs[-1] == '[DONE]'
+
+
+def test_stream_retries_transient_connect_timeout(monkeypatch):
+    calls = {'n': 0}
+
+    class Flaky(FakeClient):
+        async def send(self, req, stream=False):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise proxy.httpx.ConnectTimeout('')
+            return self.resp
+
+    async def nosleep(*a):
+        pass
+    monkeypatch.setattr(proxy.asyncio, 'sleep', nosleep)
+    lines = [content_line('hi'), finish_line()]
+    fake = Flaky(lines)
+    monkeypatch.setattr(proxy.httpx, 'AsyncClient', lambda **k: fake)
+
+    async def go():
+        resp = await proxy.stream_with_sections({'model': 'm'})
+        return ''.join([c async for c in resp.body_iterator])
+
+    out = asyncio.run(go())
+    assert calls['n'] == 2
+    assert 'hi' in out
+    assert out.rstrip().endswith('[DONE]')
+
+
+def test_stream_connect_failure_returns_502_with_type(monkeypatch):
+    class Dead(FakeClient):
+        async def send(self, req, stream=False):
+            raise proxy.httpx.ConnectTimeout('')
+
+    async def nosleep(*a):
+        pass
+    monkeypatch.setattr(proxy.asyncio, 'sleep', nosleep)
+    fake = Dead([])
+    monkeypatch.setattr(proxy.httpx, 'AsyncClient', lambda **k: fake)
+    resp = asyncio.run(proxy.stream_with_sections({'model': 'm'}))
+    assert resp.status_code == 502
+    assert b'ConnectTimeout' in resp.body
