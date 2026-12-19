@@ -178,6 +178,21 @@ def test_parse_dsml_invoke_parameter():
     assert json.loads(tcs[0]['function']['arguments']) == {'k': 'v'}
 
 
+def test_parse_dsml_invoke_extra_attributes():
+    p = '<' + BAR + 'DSML' + BAR
+    text = (
+        dsml_open()
+        + p + 'invoke name="f" string="true">'
+        + p + 'parameter name="k" string="true">v'
+        + '</' + BAR + 'DSML' + BAR + 'parameter>'
+        + '</' + BAR + 'DSML' + BAR + 'invoke>'
+        + dsml_close()
+    )
+    tcs = proxy.parse_raw_tool_calls(proxy.normalize_raw_tool_calls(text))
+    assert tcs[0]['function']['name'] == 'f'
+    assert json.loads(tcs[0]['function']['arguments']) == {'k': 'v'}
+
+
 def test_parse_qwen_xml_and_json():
     xml = '<tool_call><name>q</name><parameters>{}</parameters></tool_call>'
     assert proxy.parse_qwen_xml_tool_calls(xml)[0]['function']['name'] == 'q'

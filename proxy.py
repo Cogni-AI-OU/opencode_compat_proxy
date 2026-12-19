@@ -274,7 +274,7 @@ def parse_dsml_tool_calls(text):
             results.append(make_tool_call(tc.group(1).strip(), tc.group(2).strip()))
 
         # Format 2: <DSML invoke name="fn"><DSML parameter name="k" string="t">v</DSML parameter></DSML invoke>
-        invoke_pat = re.escape("<" + DSML_BAR + "DSML" + DSML_BAR + "invoke") + r'\s+name="([^"]+)"\s*>'
+        invoke_pat = re.escape("<" + DSML_BAR + "DSML" + DSML_BAR + "invoke") + r'\s+name="([^"]+)"[^>]*>'
         for inv in re.finditer(invoke_pat, block):
             fn_name = inv.group(1)
             after_invoke = block[inv.end():]
