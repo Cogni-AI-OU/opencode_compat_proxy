@@ -179,11 +179,20 @@ def make_tool_call(name, arguments, call_id=None):
 
 
 def _normalize_dsml_bars(text):
+    # Models sometimes emit curly quotes in DSML attributes; normalize them
+    # (1:1 replacements, so buffer indices stay valid).
+    text = (
+        text.replace("\u201c", '"').replace("\u201d", '"')
+        .replace("\u2018", "'").replace("\u2019", "'")
+    )
     # DeepSeek V4 style: double bars and/or "calls" instead of "tool_calls"
     def _v4(m):
         return ("</" if m.group(0).startswith("</") else "<") \
             + DSML_BAR + "DSML" + DSML_BAR + "tool_calls>"
     text = re.sub(r"</?(?:[\uff5c|]{2}|[\uff5c|])\s*DSML[\uff5c|]{1,2}\s*(?:tool_)?calls\s*>", _v4, text)
+    # Collapse whitespace between the bar prefix and the tag name:
+    # the V4/variant formats put a space before invoke/parameter/etc.
+    text = re.sub(r"([</][\uff5c|]{1,2}\s*DSML[\uff5c|]{1,2})\s+", r"\1", text)
     return (
         text.replace(DSML_OPEN_ALT, DSML_OPEN)
         .replace(DSML_CLOSE_ALT, DSML_CLOSE)
