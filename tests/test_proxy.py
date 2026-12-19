@@ -440,3 +440,35 @@ def test_stream_whole_block_one_chunk(monkeypatch):
                for e in evs if isinstance(e, dict)
                for c in e.get('choices', []))
     assert evs[-1] == '[DONE]'
+
+
+def test_has_complete_requires_open_before_close():
+    close = dsml_close()
+    open_ = dsml_open()
+    assert not proxy.has_complete_raw_tool_block(close + ' prose ' + open_)
+    assert proxy.has_complete_raw_tool_block(open_ + ' x ' + close)
+
+
+def test_stream_stray_close_fragment_before_real_block(monkeypatch):
+    close = dsml_close()
+    open_ = dsml_open()
+    p = '<' + BAR + 'DSML' + BAR
+    lines = [
+        reasoning_line('tag `' + close[:-1]),
+        content_line('>` broken) prose before block'),
+        content_line(' ' + open_),
+        content_line(p + 'invoke name="f">'),
+        content_line(p + 'parameter name="k" string="true">v'),
+        content_line('</' + BAR + 'DSML' + BAR + 'parameter>'),
+        content_line('</' + BAR + 'DSML' + BAR + 'invoke>'),
+        content_line(close),
+    ]
+    req = {'model': 'm', 'tools': TOOLS}
+    out, fake = collect(monkeypatch, lines, req)
+    evs = events(out)
+    assert any('tool_calls' in (c.get('delta') or {})
+               for e in evs if isinstance(e, dict)
+               for c in e.get('choices', []))
+    assert 'prose before block' in content_text(evs)
+    assert '<' + BAR + 'DSML' not in content_text(evs)
+    assert evs[-1] == '[DONE]'

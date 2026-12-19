@@ -206,14 +206,19 @@ def _normalize_dsml_bars(text):
 
 
 def has_complete_raw_tool_block(text):
+    """True only when an opening marker is followed by a matching close.
+
+    A stray close marker *before* the open (e.g. a quoted fragment in prose or
+    a reasoning/text boundary artifact) must not count as complete.
+    """
     text = _normalize_dsml_bars(text)
-    if DSML_OPEN in text and DSML_CLOSE in text:
+    if re.search(re.escape(DSML_OPEN) + r".*?" + re.escape(DSML_CLOSE), text, re.DOTALL):
         return True
-    if "<DSML>tool_calls>" in text:
+    if re.search(r"<DSML>\s*tool_calls\s*>.*?</DSML[:\s]+tool_calls\s*>", text, re.DOTALL):
         return True
-    if "<tool_calls>" in text and "</tool_calls>" in text:
+    if re.search(r"<tool_calls\s*>.*?</tool_calls\s*>", text, re.DOTALL):
         return True
-    if "<tool_call>" in text and "</tool_call>" in text:
+    if re.search(r"<tool_call>.*?</tool_call>", text, re.DOTALL):
         return True
     return False
 
@@ -571,6 +576,20 @@ def _find_dsml_start(text):
     return find_raw_tool_start(text)
 
 
+_OPEN_MARKER_RE = re.compile(
+    r"<(?:[\uff5c|]{2}|[\uff5c|])\s*DSML[\uff5c|]{1,2}\s*(?:tool_)?calls\s*>"
+    r"|<DSML>\s*tool_calls\s*>"
+    r"|<tool_calls\s*>"
+    r"|<tool_call>"
+)
+
+
+def _find_open_marker_start(text):
+    """Position of the first opening tool marker in raw text (or len(text))."""
+    m = _OPEN_MARKER_RE.search(text)
+    return m.start() if m else len(text)
+
+
 def _marker_candidate_start(text):
     """Start offset of the earliest DSML marker (complete or partial tail).
 
@@ -706,7 +725,7 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
 
                 if dsml_mode:
                     if has_complete_raw_tool_block(buffer):
-                        idx = _find_dsml_start(buffer)
+                        idx = _find_open_marker_start(buffer)
                         if idx > emitted:
                             yield _make_content_sse(chunk_id, model, buffer[emitted:idx])
                         emitted = max(emitted, idx)
