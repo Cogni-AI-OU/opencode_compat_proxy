@@ -78,6 +78,14 @@ RAW_TOOL_FRAGMENT_MARKERS = RAW_TOOL_OPEN_MARKERS + (
     "</|DSML|parameter",
     "</|DSML|tool_calls",
     "</|DSML|system-reminder",
+    "<|DSML|calls",
+    "</|DSML|calls",
+    "<||DSML||calls",
+    "</||DSML||calls",
+    "<" + DSML_BAR + "DSML" + DSML_BAR + "calls",
+    "</" + DSML_BAR + "DSML" + DSML_BAR + "calls",
+    "<" + DSML_BAR + DSML_BAR + "DSML" + DSML_BAR + DSML_BAR + "calls",
+    "</" + DSML_BAR + DSML_BAR + "DSML" + DSML_BAR + DSML_BAR + "calls",
     "<dcp-system-reminder>",
     "</dcp-system-reminder>",
     "<dcp-message-id>",
@@ -221,6 +229,8 @@ def has_complete_raw_tool_block(text):
         return True
     if re.search(r"<tool_call>.*?</tool_call>", text, re.DOTALL):
         return True
+    if _BARE_CALL_RE.search(text):
+        return True
     return False
 
 
@@ -252,6 +262,8 @@ def has_any_dsml_prefix(text):
     if not text:
         return False
     text = _normalize_dsml_bars(text)
+    if _BARE_START_RE.search(text):
+        return True
     for marker in RAW_TOOL_FRAGMENT_MARKERS:
         if marker in text:
             return True
@@ -338,11 +350,41 @@ def parse_qwen_xml_tool_calls(text):
     return results
 
 
+# Malformed "bare" tool-call markup: the model sometimes drops the DSML
+# namespace entirely and writes <toolname><parameter name="...">...</toolname>.
+_BARE_CALL_RE = re.compile(
+    r"<([a-z][a-z0-9_]*)\s*>\s*"
+    r"((?:<parameter\s+name=[\"'\u201c\u201d][^\"'\u201c\u201d]*[\"'\u201c\u201d][^>]*>"
+    r".*?</parameter>\s*)+)</\1\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_BARE_START_RE = re.compile(
+    r"<([a-z][a-z0-9_]*)\s*>\s*<parameter\s+name=[\"'\u201c\u201d]",
+    re.IGNORECASE,
+)
+
+def parse_bare_xml_tool_calls(text):
+    results = []
+    for m in _BARE_CALL_RE.finditer(text):
+        params = {}
+        for p in re.finditer(
+            r"<parameter\s+name=[\"'\u201c\u201d]([^\"'\u201c\u201d]*)[\"'\u201c\u201d][^>]*>(.*?)</parameter>",
+            m.group(2),
+            re.DOTALL,
+        ):
+            params[p.group(1)] = p.group(2)
+        results.append(make_tool_call(m.group(1), json.dumps(params, ensure_ascii=False)))
+    return results
+
+
 def parse_raw_tool_calls(text):
     tc = parse_dsml_tool_calls(text)
     if tc:
         return tc
     tc = parse_qwen_xml_tool_calls(text)
+    if tc:
+        return tc
+    tc = parse_bare_xml_tool_calls(text)
     if tc:
         return tc
     # tool block found but nothing parsed — log the block for debugging
@@ -640,10 +682,28 @@ _OPEN_MARKER_RE = re.compile(
 )
 
 
+def _ends_with_partial_marker(text):
+    """True if text ends with a proper prefix of any tool marker."""
+    norm = _normalize_dsml_bars(text)
+    tail = norm[-150:]
+    for marker in RAW_TOOL_FRAGMENT_MARKERS:
+        max_size = min(len(tail), len(marker) - 1)
+        for size in range(max_size, 2, -1):
+            if marker.startswith(tail[-size:]):
+                return True
+    return False
+
+
 def _find_open_marker_start(text):
     """Position of the first opening tool marker in raw text (or len(text))."""
+    starts = []
     m = _OPEN_MARKER_RE.search(text)
-    return m.start() if m else len(text)
+    if m:
+        starts.append(m.start())
+    m = _BARE_START_RE.search(text)
+    if m:
+        starts.append(m.start())
+    return min(starts) if starts else len(text)
 
 
 def _marker_candidate_start(text):
@@ -653,6 +713,9 @@ def _marker_candidate_start(text):
     """
     norm = _normalize_dsml_bars(text)
     best = len(norm)
+    mb = _BARE_START_RE.search(norm)
+    if mb and mb.start() < best:
+        best = mb.start()
     for marker in RAW_TOOL_FRAGMENT_MARKERS:
         i = norm.find(marker)
         if i != -1 and i < best:
@@ -672,8 +735,8 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
     chunk_id = "chatcmpl-" + uuid.uuid4().hex[:12]
     model = upstream_req.get("model", "deepseek")
     # Only intercept/convert when tools are actually offered: without this
-    # guard, DSML markup merely *quoted* in ordinary content (e.g. discussing
-    # this proxy) is mistaken for a real tool call and truncates the stream.
+    # guard, tool-call markup merely *quoted* in ordinary content (e.g.
+    # discussing this proxy) is mistaken for a real tool call.
     convert_tools = bool(upstream_req.get("tools"))
 
     req_headers = {"Accept": "text/event-stream"}
@@ -726,8 +789,9 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
         nonlocal chunk_id, model
         buffer = ""
         segments = []   # (start, end, is_reasoning, field) spans of `buffer`
+        held = []       # raw lines withheld (one-chunk holdback)
         dsml_mode = False
-        emitted = 0        # chars of `buffer` already forwarded as content
+        emitted = 0        # chars of `buffer` already forwarded
         sent_finish = False  # a finish_reason chunk was actually forwarded
 
         def append_text(t, is_reason, field=None):
@@ -753,6 +817,17 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                     out.append(_make_content_sse(chunk_id, model, piece))
             return out
 
+        def reset_buffer():
+            nonlocal buffer, emitted
+            buffer = ""
+            emitted = 0
+            segments.clear()
+
+        def flush_held():
+            for h in held:
+                yield h
+            held.clear()
+
         try:
             async for raw_line in resp.aiter_lines():
                 if not raw_line:
@@ -770,9 +845,6 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                 if ev.get("model"):
                     model = ev["model"]
 
-                # No tools offered -> nothing to convert: pass every chunk
-                # through untouched (markup quoted in ordinary content must
-                # never be mistaken for a tool call).
                 if not convert_tools:
                     choices = ev.get("choices") or []
                     if choices and choices[0].get("finish_reason") is not None:
@@ -783,6 +855,8 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                 choices = ev.get("choices", [])
                 if not choices:
                     # usage / metadata chunk
+                    for h in flush_held():
+                        yield h
                     yield raw_line + "\n\n"
                     continue
 
@@ -791,6 +865,26 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                 is_finish = choices[0].get("finish_reason") is not None
 
                 if "role" in delta:
+                    for h in flush_held():
+                        yield h
+                    if is_finish:
+                        sent_finish = True
+                    yield raw_line + "\n\n"
+                    continue
+
+                if delta.get("tool_calls"):
+                    # Native structured tool call: release the safe prefix
+                    # (dropping any incomplete marker fragment) and pass the
+                    # chunk through unchanged.
+                    if dsml_mode or held:
+                        safe = _marker_candidate_start(buffer)
+                        if safe > emitted:
+                            for part in emit_slice(emitted, safe):
+                                yield part
+                        reset_buffer()
+                        dsml_mode = False
+                    for h in flush_held():
+                        yield h
                     if is_finish:
                         sent_finish = True
                     yield raw_line + "\n\n"
@@ -802,6 +896,8 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                 combined = reasoning + text
 
                 if not combined:
+                    for h in flush_held():
+                        yield h
                     if not dsml_mode:
                         if is_finish:
                             sent_finish = True
@@ -820,6 +916,7 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                         for part in emit_slice(emitted, safe):
                             yield part
                         emitted = safe
+                    held.clear()
 
                 if dsml_mode:
                     if has_complete_raw_tool_block(buffer):
@@ -843,23 +940,32 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                         if emitted < len(buffer):
                             for part in emit_slice(emitted, len(buffer)):
                                 yield part
-                        buffer = ""
-                        segments.clear()
-                        emitted = 0
+                        reset_buffer()
                         dsml_mode = False
                     continue
 
-                if is_finish:
-                    sent_finish = True
-                yield raw_line + "\n\n"
-                emitted = len(buffer)
+                # Normal chunk: flush the previously held raw line(s), then
+                # hold this one until the next chunk confirms it is safe.
+                for h in flush_held():
+                    yield h
+                held.append(raw_line + "\n\n")
+                emitted = len(buffer) - len(combined)
 
             # Stream ended
             if dsml_mode and emitted < len(buffer):
-                # Marker seen but block never completed: flush the rest.
-                for part in emit_slice(emitted, len(buffer)):
-                    yield part
+                # Marker seen but block never completed: drop only a trailing
+                # incomplete marker fragment; keep all other text.
+                if _ends_with_partial_marker(buffer):
+                    safe = _marker_candidate_start(buffer)
+                else:
+                    safe = len(buffer)
+                if safe > emitted:
+                    for part in emit_slice(emitted, safe):
+                        yield part
                 emitted = len(buffer)
+            else:
+                for h in flush_held():
+                    yield h
 
             if not sent_finish:
                 yield "data: " + json.dumps({

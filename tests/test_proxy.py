@@ -438,6 +438,59 @@ def test_stream_false_positive_keeps_reasoning_channel(monkeypatch):
     assert evs[-1] == '[DONE]'
 
 
+def test_parse_bare_xml_tool_call():
+    text = ('Prose before.\n<terminal>\n'
+            '<parameter name="command">echo hi</parameter>\n'
+            '<parameter name="cd">/tmp</parameter>\n'
+            '</terminal>\nprose after.')
+    assert proxy.has_complete_raw_tool_block(text)
+    assert proxy.has_any_dsml_prefix(text)
+    tcs = proxy.parse_raw_tool_calls(text)
+    assert tcs[0]['function']['name'] == 'terminal'
+    args = json.loads(tcs[0]['function']['arguments'])
+    assert args == {'command': 'echo hi', 'cd': '/tmp'}
+
+
+def test_stream_bare_xml_block_converts(monkeypatch):
+    lines = [
+        content_line('Now rewiring delta.\n'),
+        content_line('<\n'),
+        content_line('<terminal>\n'),
+        content_line('<parameter name="command">echo x</parameter>\n'),
+        content_line('<parameter name="cd">/tmp</parameter>\n'),
+        content_line('</terminal>'),
+    ]
+    req = {'model': 'm', 'tools': TOOLS}
+    out, fake = collect(monkeypatch, lines, req)
+    evs = events(out)
+    assert any('tool_calls' in (c.get('delta') or {})
+               for e in evs if isinstance(e, dict)
+               for c in e.get('choices', []))
+    assert '<terminal>' not in content_text(evs)
+    assert evs[-1] == '[DONE]'
+
+
+def test_stream_native_tool_call_after_partial_marker(monkeypatch):
+    native = sse({'id': 'x', 'model': 'm', 'choices': [{'delta': {
+        'tool_calls': [{'index': 0, 'id': 'call_1', 'type': 'function',
+                        'function': {'name': 'f', 'arguments': '{}'}}]}}]})
+    lines = [
+        reasoning_line('thinking ' + dsml_open()),
+        native,
+        finish_line(),
+    ]
+    req = {'model': 'm', 'tools': TOOLS}
+    out, fake = collect(monkeypatch, lines, req)
+    evs = events(out)
+    native_seen = any(
+        (c.get('delta') or {}).get('tool_calls')
+        for e in evs if isinstance(e, dict)
+        for c in e.get('choices', [])
+    )
+    assert native_seen
+    assert evs[-1] == '[DONE]'
+
+
 def test_stream_prefix_and_marker_same_chunk(monkeypatch):
     lines = [
         content_line('Working. ' + dsml_open()),
