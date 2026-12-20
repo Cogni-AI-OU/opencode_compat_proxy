@@ -902,3 +902,44 @@ def test_stream_retries_malformed_tool_call(monkeypatch):
                for e in evs if isinstance(e, dict)
                for c in e.get('choices', []))
     assert evs[-1] == '[DONE]'
+
+
+def test_stream_unclosed_function_calls_converts(monkeypatch):
+    # Real leak: model emitted the function_calls wrapper + invoke + params
+    # but never the closing wrapper tag before the stream ended.
+    lines = [
+        reasoning_line('I will call the terminal now.'),
+        reasoning_line('<function_calls>'),
+        reasoning_line('<invoke name="terminal">'),
+        reasoning_line('<parameter name="cd">/tmp/project</parameter>'),
+        reasoning_line('<parameter name="command">ls -la | tail -5</parameter>'),
+        reasoning_line('</invoke>'),
+        finish_line(),
+    ]
+    req = {'model': 'm', 'tools': TOOLS}
+    out, fake = collect(monkeypatch, lines, req)
+    evs = events(out)
+    assert any('tool_calls' in (c.get('delta') or {})
+               for e in evs if isinstance(e, dict)
+               for c in e.get('choices', []))
+    assert '<invoke' not in content_text(evs)
+    assert evs[-1] == '[DONE]'
+
+
+def test_stream_unclosed_dsml_converts(monkeypatch):
+    # Same but with the DSML wrapper missing its close tag
+    lines = [
+        reasoning_line('running ' + dsml_open()),
+        reasoning_line('<' + BAR + 'DSML' + BAR + 'invoke name="terminal">'),
+        reasoning_line('<' + BAR + 'DSML' + BAR + 'parameter name="command" string="true">ls; echo ok</'
+                       + BAR + 'DSML' + BAR + 'parameter>'),
+        reasoning_line('</' + BAR + 'DSML' + BAR + 'invoke>'),
+        finish_line(),
+    ]
+    req = {'model': 'm', 'tools': TOOLS}
+    out, fake = collect(monkeypatch, lines, req)
+    evs = events(out)
+    assert any('tool_calls' in (c.get('delta') or {})
+               for e in evs if isinstance(e, dict)
+               for c in e.get('choices', []))
+    assert evs[-1] == '[DONE]'

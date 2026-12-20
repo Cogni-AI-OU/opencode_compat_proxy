@@ -289,40 +289,46 @@ def has_any_dsml_prefix(text, tool_names=None):
     return False
 
 
-def parse_dsml_tool_calls(text):
+def _parse_dsml_block(block, results):
+    # Format 1: <name>fn</name><parameters>...</parameters>
+    for tc in re.finditer(
+        r"<name>\s*(.*?)\s*</name>.*?<parameters>\s*(.*?)\s*</parameters>",
+        block,
+        re.DOTALL,
+    ):
+        results.append(make_tool_call(tc.group(1).strip(), tc.group(2).strip()))
+
+    # Format 2: <DSML invoke name="fn"><DSML parameter name="k" string="t">v</DSML parameter></DSML invoke>
+    invoke_pat = re.escape("<" + DSML_BAR + "DSML" + DSML_BAR + "invoke") + r'\s+names?="([^"]+)"[^>]*>'
+    for inv in re.finditer(invoke_pat, block):
+        fn_name = inv.group(1)
+        after_invoke = block[inv.end():]
+        end_invoke = re.search(re.escape("</" + DSML_BAR + "DSML" + DSML_BAR + "invoke>"), after_invoke)
+        if not end_invoke:
+            continue
+        param_block = after_invoke[:end_invoke.start()]
+        params = {}
+        for p in re.finditer(
+            re.escape("<" + DSML_BAR + "DSML" + DSML_BAR + "parameter") +
+            r'\s+name="([^"]+)"\s*(?:string="[^"]*"\s*)?' +
+            r">(.*?)</" + DSML_BAR + "DSML" + DSML_BAR + "parameter>",
+            param_block,
+            re.DOTALL,
+        ):
+            params[p.group(1)] = p.group(2).strip()
+        results.append(make_tool_call(fn_name, json.dumps(params, ensure_ascii=False)))
+
+
+def parse_dsml_tool_calls(text, allow_unclosed=False):
     results = []
     for m in re.finditer(
         re.escape(DSML_OPEN) + r"(.*?)" + re.escape(DSML_CLOSE), text, re.DOTALL
     ):
-        block = m.group(1)
-
-        # Format 1: <name>fn</name><parameters>...</parameters>
-        for tc in re.finditer(
-            r"<name>\s*(.*?)\s*</name>.*?<parameters>\s*(.*?)\s*</parameters>",
-            block,
-            re.DOTALL,
-        ):
-            results.append(make_tool_call(tc.group(1).strip(), tc.group(2).strip()))
-
-        # Format 2: <DSML invoke name="fn"><DSML parameter name="k" string="t">v</DSML parameter></DSML invoke>
-        invoke_pat = re.escape("<" + DSML_BAR + "DSML" + DSML_BAR + "invoke") + r'\s+names?="([^"]+)"[^>]*>'
-        for inv in re.finditer(invoke_pat, block):
-            fn_name = inv.group(1)
-            after_invoke = block[inv.end():]
-            end_invoke = re.search(re.escape("</" + DSML_BAR + "DSML" + DSML_BAR + "invoke>"), after_invoke)
-            if not end_invoke:
-                continue
-            param_block = after_invoke[:end_invoke.start()]
-            params = {}
-            for p in re.finditer(
-                re.escape("<" + DSML_BAR + "DSML" + DSML_BAR + "parameter") +
-                r'\s+name="([^"]+)"\s*(?:string="[^"]*"\s*)?' +
-                r">(.*?)</" + DSML_BAR + "DSML" + DSML_BAR + "parameter>",
-                param_block,
-                re.DOTALL,
-            ):
-                params[p.group(1)] = p.group(2).strip()
-            results.append(make_tool_call(fn_name, json.dumps(params, ensure_ascii=False)))
+        _parse_dsml_block(m.group(1), results)
+    if not results and allow_unclosed and DSML_OPEN in text:
+        # Stream ended before the close tag: parse the tail as a block.
+        idx = text.rfind(DSML_OPEN)
+        _parse_dsml_block(text[idx + len(DSML_OPEN):], results)
     return results
 
 
@@ -459,8 +465,8 @@ def parse_named_args_tool_calls(text, tool_names=None):
     return results
 
 
-def parse_raw_tool_calls(text, tool_names=None):
-    tc = parse_dsml_tool_calls(text)
+def parse_raw_tool_calls(text, tool_names=None, allow_unclosed=False):
+    tc = parse_dsml_tool_calls(text, allow_unclosed=allow_unclosed)
     if tc:
         return tc
     tc = parse_qwen_xml_tool_calls(text)
@@ -1179,6 +1185,44 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
 
             # Stream ended
             if dsml_mode and emitted < len(buffer):
+                # Block never "completed" (e.g. the model dropped the wrapper
+                # close tag, as seen in real leaks). Try parsing what we have
+                # before giving up: unwrapped invokes often parse fine.
+                tcs = parse_raw_tool_calls(normalize_raw_tool_calls(buffer), tool_names, allow_unclosed=True)
+                if tcs:
+                    idx = _find_open_marker_start(buffer, tool_names)
+                    if idx > emitted:
+                        for part in emit_slice(emitted, idx):
+                            yield part
+                    for tc in build_stream_tool_call_chunks(tcs, chunk_id, model):
+                        yield "data: " + json.dumps(tc) + "\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
+                if _depth < _RETRY_MAX and _mentions_tool(buffer, tool_names):
+                    log.warning("unclosed tool block; retrying upstream with feedback (attempt %d)", _depth + 1)
+                    with contextlib.suppress(Exception):
+                        await _resp.aclose()
+                    with contextlib.suppress(Exception):
+                        await _client.aclose()
+                    new_client, new_resp = await _open_upstream_stream(
+                        _build_retry_payload(upstream_req, buffer), req_headers)
+                    if new_client is None:
+                        err = f"{type(new_resp).__name__}: {new_resp}"
+                        yield "data: " + json.dumps({"error": {"message": "retry failed: " + err}}) + "\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+                    if new_resp.status_code != 200:
+                        body = (await new_resp.aread()).decode("utf-8", errors="replace")
+                        with contextlib.suppress(Exception):
+                            await new_resp.aclose()
+                        with contextlib.suppress(Exception):
+                            await new_client.aclose()
+                        yield "data: " + json.dumps({"error": {"message": body[:2000], "code": new_resp.status_code}}) + "\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+                    async for out_chunk in generate(new_client, new_resp, _depth + 1):
+                        yield out_chunk
+                    return
                 # Marker seen but block never completed: drop only a trailing
                 # incomplete marker fragment; keep all other text.
                 if _ends_with_partial_marker(buffer):
