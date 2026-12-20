@@ -63,6 +63,7 @@ seen in the wild, and the official DeepSeek references.
 - **Reasoning content** — tool blocks emitted in the `reasoning`/`reasoning_content` channel are also detected and converted; normal reasoning passes through natively with its field intact
 - **Safe streaming** — content before a tool block is forwarded once (no duplication, no loss), raw chunks pass through untouched, converted arguments are streamed in 32-char chunks, and every stream ends with exactly one `finish_reason` chunk and `[DONE]`
 - **False-positive fallback** — if a complete-looking block parses to nothing, the text is flushed as content and the stream continues instead of cutting off
+- **Malformed-call retry** — if a complete-looking block parses to nothing and mentions an offered tool name, the proxy re-issues the upstream request once with format feedback (streaming and non-streaming) so the model can retry, instead of ending the turn silently
 - **Auth forwarding** — `Authorization` and `User-Agent` are forwarded to upstream on both streaming and non-streaming paths and on `/v1/models`
 - **Header handling** — hop-by-hop headers filtered; `content-type` is preserved; stale `content-encoding`/`content-length` are dropped from passthrough responses
 - **Request sanitization** — strips known internal artifact blocks from history, normalizes empty assistant messages, drops empty `tools`, disables reasoning-content merging, keeps only `type=function` tools

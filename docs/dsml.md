@@ -62,6 +62,9 @@ community reports list these variants:
   `parse_function_calls_invokes()`, `parse_named_args_tool_calls()` — fallback envelopes.
   The named-args form is only parsed when the tag name matches a tool offered in
   the request, to avoid matching HTML-like markup.
+- Malformed-call retry: when a complete-looking block parses to nothing and
+  mentions an offered tool name, the proxy retries the upstream request once
+  with format feedback appended.
 - Streaming: buffer + one-chunk holdback, marker detection across
   reasoning/content, tool-call output as chunked OpenAI `tool_calls`, reads
   only convert when the request offers `tools`.

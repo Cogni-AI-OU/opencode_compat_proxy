@@ -7,6 +7,7 @@ llama.cpp (port 8000).
 """
 
 import asyncio
+import contextlib
 import html
 import json
 import logging
@@ -490,6 +491,24 @@ def collect_text_fields(delta):
     return "".join(parts)
 
 
+def _non_stream_malformed(body, tool_names):
+    """True if the response has a complete-looking block that parses to nothing."""
+    try:
+        msg = body["choices"][0].get("message", {}) or {}
+    except Exception:
+        return False
+    if msg.get("tool_calls"):
+        return False
+    content = msg.get("content") or ""
+    if not content or not tool_names:
+        return False
+    if not _mentions_tool(content, tool_names):
+        return False
+    if not has_complete_raw_tool_block(content, tool_names):
+        return False
+    return not parse_raw_tool_calls(normalize_raw_tool_calls(content), tool_names)
+
+
 def convert_non_streaming_response(body, convert=True, tool_names=None):
     msg = body.get("choices", [{}])[0].get("message", {})
     content = msg.get("content", "") or ""
@@ -840,6 +859,69 @@ def _marker_candidate_start(text, tool_names=None):
     return min(best, len(text))
 
 
+_RETRY_MAX = 1
+
+
+def _mentions_tool(text, tool_names):
+    if not tool_names or not text:
+        return False
+    for n in tool_names:
+        if re.search(r"\b" + re.escape(n) + r"\b", text):
+            return True
+    return False
+
+
+def _retry_feedback_text():
+    ex = (
+        f"{DSML_OPEN}\n"
+        f'{DSML_TAG_PREFIX}invoke name="TOOL_NAME">\n'
+        f'{DSML_TAG_PREFIX}parameter name="ARG_NAME" string="true">VALUE{DSML_CLOSE_PREFIX}parameter>\n'
+        f'{DSML_CLOSE_PREFIX}invoke>\n'
+        f"{DSML_CLOSE}"
+    )
+    return (
+        "Your previous response contained a tool call whose markup was malformed "
+        "and could not be parsed. Please re-issue the intended tool call using the "
+        "standard DeepSeek DSML format exactly:\n" + ex + "\n"
+        'One invoke per call, one parameter per argument; use string="true" for raw '
+        'string values and string="false" for JSON values. Reply with only the tool call.'
+    )
+
+
+def _build_retry_payload(upstream_req, malformed_text):
+    msgs = list(upstream_req.get("messages") or [])
+    msgs.append({"role": "assistant", "content": (malformed_text or "")[:4000]})
+    msgs.append({"role": "user", "content": _retry_feedback_text()})
+    p = dict(upstream_req)
+    p["messages"] = msgs
+    return p
+
+
+async def _open_upstream_stream(payload, headers):
+    client = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
+    last_exc = None
+    for attempt in range(3):
+        try:
+            resp = await client.send(
+                client.build_request(
+                    "POST", UPSTREAM + "/v1/chat/completions",
+                    json=payload, headers=headers,
+                ),
+                stream=True,
+            )
+            return client, resp
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as e:
+            last_exc = e
+            log.warning("Upstream attempt %d failed: %s: %s", attempt + 1, type(e).__name__, e)
+            if attempt < 2:
+                await asyncio.sleep(1)
+        except Exception as e:
+            last_exc = e
+            break
+    await client.aclose()
+    return None, last_exc
+
+
 async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None, user_agent=None):
     chunk_id = "chatcmpl-" + uuid.uuid4().hex[:12]
     model = upstream_req.get("model", "deepseek")
@@ -901,7 +983,7 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
         log.error("Upstream returned error %d: %s", resp.status_code, err_content.decode("utf-8", errors="replace"))
         return Response(content=err_content, status_code=resp.status_code, media_type="application/json")
 
-    async def generate():
+    async def generate(_client, _resp, _depth=0):
         nonlocal chunk_id, model
         buffer = ""
         segments = []   # (start, end, is_reasoning, field) spans of `buffer`
@@ -945,7 +1027,7 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
             held.clear()
 
         try:
-            async for raw_line in resp.aiter_lines():
+            async for raw_line in _resp.aiter_lines():
                 if not raw_line:
                     continue
 
@@ -1049,9 +1131,37 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                             # the dropped stream as an error and retries forever.
                             yield "data: [DONE]\n\n"
                             return
-                        # False positive: marker-shaped text that parses to
-                        # nothing (e.g. markup quoted in prose). Flush it as
-                        # content and keep streaming instead of cutting off.
+                        # A complete-looking block that parses to nothing.
+                        # If it mentions an offered tool, treat it as a
+                        # malformed call and retry upstream with feedback.
+                        if _depth < _RETRY_MAX and _mentions_tool(buffer, tool_names):
+                            log.warning("malformed tool block; retrying upstream with feedback (attempt %d)", _depth + 1)
+                            with contextlib.suppress(Exception):
+                                await _resp.aclose()
+                            with contextlib.suppress(Exception):
+                                await _client.aclose()
+                            new_client, new_resp = await _open_upstream_stream(
+                                _build_retry_payload(upstream_req, buffer), req_headers)
+                            if new_client is None:
+                                err = f"{type(new_resp).__name__}: {new_resp}"
+                                yield "data: " + json.dumps({"error": {"message": "retry failed: " + err}}) + "\n\n"
+                                yield "data: [DONE]\n\n"
+                                return
+                            if new_resp.status_code != 200:
+                                body = (await new_resp.aread()).decode("utf-8", errors="replace")
+                                with contextlib.suppress(Exception):
+                                    await new_resp.aclose()
+                                with contextlib.suppress(Exception):
+                                    await new_client.aclose()
+                                yield "data: " + json.dumps({"error": {"message": body[:2000], "code": new_resp.status_code}}) + "\n\n"
+                                yield "data: [DONE]\n\n"
+                                return
+                            async for out_chunk in generate(new_client, new_resp, _depth + 1):
+                                yield out_chunk
+                            return
+                        # Otherwise: marker-shaped text that parses to nothing
+                        # (markup quoted in prose). Flush it as content and
+                        # keep streaming instead of cutting off.
                         log.warning("complete raw tool block parsed empty; falling back to content")
                         if emitted < len(buffer):
                             for part in emit_slice(emitted, len(buffer)):
@@ -1092,10 +1202,12 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                 }) + "\n\n"
             yield "data: [DONE]\n\n"
         finally:
-            await resp.aclose()
-            await client.aclose()
+            with contextlib.suppress(Exception):
+                await _resp.aclose()
+            with contextlib.suppress(Exception):
+                await _client.aclose()
 
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    return StreamingResponse(generate(client, resp), media_type="text/event-stream")
 
 
 @app.api_route("/v1/chat/completions", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])
@@ -1154,26 +1266,40 @@ async def proxy(request: Request):
             user_agent=upstream_headers.get("user-agent"),
         )
 
+    ns_names = set()
+    for t in ((j or {}).get("tools") or []):
+        if isinstance(t, dict) and isinstance(t.get("function"), dict):
+            n = t["function"].get("name")
+            if isinstance(n, str) and n:
+                ns_names.add(n)
+    payload = j if j is not None else json.loads(body_bytes)
+
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
         upstream_resp = await client.post(
             UPSTREAM + "/v1/chat/completions",
-            json=j if j is not None else json.loads(body_bytes),
+            json=payload,
             headers=upstream_headers,
         )
 
     try:
         result = upstream_resp.json()
-        ns_names = set()
-        for t in ((j or {}).get("tools") or []):
-            if isinstance(t, dict) and isinstance(t.get("function"), dict):
-                n = t["function"].get("name")
-                if isinstance(n, str) and n:
-                    ns_names.add(n)
         result = convert_non_streaming_response(
             result,
             convert=(j is None) or bool(j.get("tools")),
             tool_names=ns_names or None,
         )
+        if _non_stream_malformed(result, ns_names or None):
+            log.warning("non-stream malformed tool block; retrying with feedback")
+            bad_content = (result.get("choices", [{}])[0].get("message", {}) or {}).get("content") or ""
+            retry_payload = _build_retry_payload(payload, bad_content)
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                upstream_resp = await client.post(
+                    UPSTREAM + "/v1/chat/completions",
+                    json=retry_payload,
+                    headers=upstream_headers,
+                )
+            result = upstream_resp.json()
+            result = convert_non_streaming_response(result, convert=True, tool_names=ns_names or None)
         msg = result.get("choices", [{}])[0].get("message", {})
         finish = result.get("choices", [{}])[0].get("finish_reason", "?")
         content_preview = (msg.get("content") or "")[:200].replace("\n", "\\n")

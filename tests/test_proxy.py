@@ -850,3 +850,55 @@ def test_stream_named_args_terminal(monkeypatch):
                for c in e.get('choices', []))
     assert '<terminal>' not in content_text(evs)
     assert evs[-1] == '[DONE]'
+
+
+def test_stream_retries_malformed_tool_call(monkeypatch):
+    class SeqClient:
+        def __init__(self, responses):
+            self.responses = list(responses)
+            self.sent_payloads = []
+            self.request_headers = None
+
+        def build_request(self, method, url, json=None, headers=None):
+            self.sent_payloads.append(json)
+            self.request_headers = headers
+            return None
+
+        async def send(self, req, stream=False):
+            return self.responses.pop(0)
+
+        async def aclose(self):
+            pass
+
+    malformed = dsml_open() + ' terminal --help ' + dsml_close()
+    first = FakeResp([content_line('Intro. '), content_line(malformed)])
+    second = FakeResp([
+        content_line(dsml_open()
+                     + '<name>terminal</name>'
+                     + '<parameters>{"command": "ls"}</parameters>'
+                     + dsml_close()),
+    ])
+    fake = SeqClient([first, second])
+    monkeypatch.setattr(proxy.httpx, 'AsyncClient', lambda **k: fake)
+    req = {
+        'model': 'm',
+        'tools': [{'type': 'function', 'function': {'name': 'terminal'}}],
+        'messages': [{'role': 'user', 'content': 'hi'}],
+    }
+
+    async def go():
+        r = await proxy.stream_with_sections(req)
+        return ''.join([c async for c in r.body_iterator])
+
+    out = asyncio.run(go())
+    evs = events(out)
+    assert len(fake.sent_payloads) == 2
+    p2 = fake.sent_payloads[1]
+    assert p2['messages'][-2]['role'] == 'assistant'
+    assert 'terminal --help' in p2['messages'][-2]['content']
+    assert p2['messages'][-1]['role'] == 'user'
+    assert 'malformed' in p2['messages'][-1]['content']
+    assert any('tool_calls' in (c.get('delta') or {})
+               for e in evs if isinstance(e, dict)
+               for c in e.get('choices', []))
+    assert evs[-1] == '[DONE]'
