@@ -785,3 +785,18 @@ def test_stream_dsml_missing_leading_bar(monkeypatch):
                for c in e.get('choices', []))
     assert ('<' + BAR + 'DSML') not in content_text(evs)
     assert evs[-1] == '[DONE]'
+
+
+def test_parse_dsml_invoke_attr_typo_names():
+    # Real leaked block: invoke attr was misspelled `names=` by the model.
+    text = (
+        dsml_open() + '\n'
+        + '<' + BAR + 'DSML' + BAR + ' invoke names="terminal">\n'
+        + '<' + BAR + 'DSML' + BAR + ' parameter name="cd" string="true">cb'
+        + '</' + BAR + 'DSML' + BAR + ' parameter>\n'
+        + '</' + BAR + 'DSML' + BAR + ' invoke>\n'
+        + dsml_close()
+    )
+    tcs = proxy.parse_raw_tool_calls(proxy.normalize_raw_tool_calls(text))
+    assert tcs[0]['function']['name'] == 'terminal'
+    assert json.loads(tcs[0]['function']['arguments']) == {'cd': 'cb'}
