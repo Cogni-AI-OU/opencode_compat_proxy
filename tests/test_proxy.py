@@ -800,3 +800,53 @@ def test_parse_dsml_invoke_attr_typo_names():
     tcs = proxy.parse_raw_tool_calls(proxy.normalize_raw_tool_calls(text))
     assert tcs[0]['function']['name'] == 'terminal'
     assert json.loads(tcs[0]['function']['arguments']) == {'cd': 'cb'}
+
+
+TOOLS_NAMED = [{'type': 'function', 'function': {'name': 'terminal'}}]
+
+
+def test_parse_named_args_terminal():
+    # Bare <terminal> with argument-named child elements (read-only command)
+    text = (
+        '<terminal>\n'
+        '<cd>/tmp/project</cd>\n'
+        '<command>make 2>&1 | tail -10 && echo done</command>\n'
+        '<timeout_ms>300000</timeout_ms>\n'
+        '</terminal>\n'
+    )
+    assert proxy.has_complete_raw_tool_block(text, {'terminal'})
+    assert proxy.has_any_dsml_prefix(text, {'terminal'})
+    tcs = proxy.parse_raw_tool_calls(text, {'terminal'})
+    assert tcs[0]['function']['name'] == 'terminal'
+    args = json.loads(tcs[0]['function']['arguments'])
+    assert args == {'cd': '/tmp/project',
+                    'command': 'make 2>&1 | tail -10 && echo done',
+                    'timeout_ms': '300000'}
+    # not parsed without the whitelist
+    assert proxy.parse_raw_tool_calls(text) == []
+
+
+def test_parse_named_args_in_tool_call_wrapper():
+    text = ('<tool_call>\n<terminal>\n<cd>/tmp/project</cd>\n'
+            '<command>ls -la</command>\n</terminal>\n</tool_call>')
+    tcs = proxy.parse_raw_tool_calls(text, {'terminal'})
+    assert tcs[0]['function']['name'] == 'terminal'
+    assert json.loads(tcs[0]['function']['arguments']) == {
+        'cd': '/tmp/project', 'command': 'ls -la'}
+
+
+def test_stream_named_args_terminal(monkeypatch):
+    lines = [
+        content_line('<terminal>\n'),
+        content_line('<cd>/tmp/project</cd>\n'),
+        content_line('<command>make 2>&1 | tail -10</command>\n'),
+        content_line('</terminal>'),
+    ]
+    req = {'model': 'm', 'tools': TOOLS_NAMED}
+    out, fake = collect(monkeypatch, lines, req)
+    evs = events(out)
+    assert any('tool_calls' in (c.get('delta') or {})
+               for e in evs if isinstance(e, dict)
+               for c in e.get('choices', []))
+    assert '<terminal>' not in content_text(evs)
+    assert evs[-1] == '[DONE]'

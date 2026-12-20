@@ -46,6 +46,7 @@ community reports list these variants:
 | Compact / no newlines | tags adjacent with no whitespace |
 | Block leaked into text | DSML emitted inside `content` or `reasoning` instead of structured `tool_calls` |
 | Other envelopes | bare `<tool><parameter name="…">…</terminal>`; `<function_calls><invoke name="…">…` |
+| Argument-named child tags | `<terminal><cd>/x</cd><command>ls</command></terminal>` (bare or inside `<tool_call>`) |
 
 ## How this proxy handles it
 
@@ -58,7 +59,9 @@ community reports list these variants:
 - `parse_dsml_tool_calls()` — both `<name>/<parameters>` and
   `<｜DSML｜invoke>/<｜DSML｜parameter>` formats.
 - `parse_qwen_xml_tool_calls()`, `parse_bare_xml_tool_calls()`,
-  `parse_function_calls_invokes()` — fallback envelopes.
+  `parse_function_calls_invokes()`, `parse_named_args_tool_calls()` — fallback envelopes.
+  The named-args form is only parsed when the tag name matches a tool offered in
+  the request, to avoid matching HTML-like markup.
 - Streaming: buffer + one-chunk holdback, marker detection across
   reasoning/content, tool-call output as chunked OpenAI `tool_calls`, reads
   only convert when the request offers `tools`.

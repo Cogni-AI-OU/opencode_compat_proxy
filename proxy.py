@@ -214,13 +214,17 @@ def _normalize_dsml_bars(text):
     )
 
 
-def has_complete_raw_tool_block(text):
+def has_complete_raw_tool_block(text, tool_names=None):
     """True only when an opening marker is followed by a matching close.
 
     A stray close marker *before* the open (e.g. a quoted fragment in prose or
     a reasoning/text boundary artifact) must not count as complete.
     """
     text = _normalize_dsml_bars(text)
+    if tool_names:
+        call_re, _ = _named_args_regexes(tool_names)
+        if call_re is not None and call_re.search(text):
+            return True
     if re.search(re.escape(DSML_OPEN) + r".*?" + re.escape(DSML_CLOSE), text, re.DOTALL):
         return True
     if re.search(r"<DSML>\s*tool_calls\s*>.*?</DSML[:\s]+tool_calls\s*>", text, re.DOTALL):
@@ -260,10 +264,14 @@ def find_raw_tool_start(text):
     return len(text)
 
 
-def has_any_dsml_prefix(text):
+def has_any_dsml_prefix(text, tool_names=None):
     if not text:
         return False
     text = _normalize_dsml_bars(text)
+    if tool_names:
+        _, start_re = _named_args_regexes(tool_names)
+        if start_re is not None and start_re.search(text):
+            return True
     if _BARE_START_RE.search(text):
         return True
     if _FC_START_RE.search(text):
@@ -418,7 +426,39 @@ def _fc_invokes(block):
     return out
 
 
-def parse_raw_tool_calls(text):
+def _named_args_regexes(tool_names):
+    """Build regexes for <tool>...<arg>v</arg>...</tool> calls (whitelist)."""
+    names = sorted({n for n in (tool_names or []) if isinstance(n, str) and n}, key=len, reverse=True)
+    if not names:
+        return None, None
+    alt = "|".join(re.escape(n) for n in names)
+    call = re.compile(
+        r"<(" + alt + r")\s*>\s*"
+        r"((?:<([a-z][a-z0-9_-]*)\s*>.*?</\3\s*>\s*)+)"
+        r"</\1\s*>",
+        re.DOTALL | re.IGNORECASE,
+    )
+    start = re.compile(r"<(?:" + alt + r")(?:\s*>)?", re.IGNORECASE)
+    return call, start
+
+
+def parse_named_args_tool_calls(text, tool_names=None):
+    call_re, _ = _named_args_regexes(tool_names)
+    if call_re is None:
+        return []
+    results = []
+    for m in call_re.finditer(text):
+        params = {}
+        for p in re.finditer(
+            r"<([a-z][a-z0-9_-]*)\s*>(.*?)</\1\s*>", m.group(2),
+            re.DOTALL | re.IGNORECASE,
+        ):
+            params[p.group(1)] = p.group(2)
+        results.append(make_tool_call(m.group(1), json.dumps(params, ensure_ascii=False)))
+    return results
+
+
+def parse_raw_tool_calls(text, tool_names=None):
     tc = parse_dsml_tool_calls(text)
     if tc:
         return tc
@@ -431,8 +471,12 @@ def parse_raw_tool_calls(text):
     tc = parse_function_calls_invokes(text)
     if tc:
         return tc
+    if tool_names:
+        tc = parse_named_args_tool_calls(text, tool_names)
+        if tc:
+            return tc
     # tool block found but nothing parsed — log the block for debugging
-    if has_complete_raw_tool_block(text):
+    if has_complete_raw_tool_block(text, tool_names):
         log.warning("parse_raw_tool_calls failed on: %s", text[:800])
     return []
 
@@ -446,7 +490,7 @@ def collect_text_fields(delta):
     return "".join(parts)
 
 
-def convert_non_streaming_response(body, convert=True):
+def convert_non_streaming_response(body, convert=True, tool_names=None):
     msg = body.get("choices", [{}])[0].get("message", {})
     content = msg.get("content", "") or ""
     tool_calls = msg.get("tool_calls")
@@ -455,9 +499,9 @@ def convert_non_streaming_response(body, convert=True):
     if not tool_calls and content and convert:
         if DSML_CLOSE in content or "</tool_calls>" in content or "</tool_call>" in content:
             log.info("Raw tool close tag found in content (len=%d): %s", len(content), content[:500])
-        if has_complete_raw_tool_block(content):
+        if has_complete_raw_tool_block(content, tool_names):
             normalized = normalize_raw_tool_calls(content)
-            tool_calls = parse_raw_tool_calls(normalized)
+            tool_calls = parse_raw_tool_calls(normalized, tool_names)
             if tool_calls:
                 log.info("Converted %d tool_calls from non-stream content", len(tool_calls))
                 msg["tool_calls"] = tool_calls
@@ -738,7 +782,7 @@ def _ends_with_partial_marker(text):
     return False
 
 
-def _find_open_marker_start(text):
+def _find_open_marker_start(text, tool_names=None):
     """Position of the first opening tool marker in raw text (or len(text))."""
     starts = []
     m = _OPEN_MARKER_RE.search(text)
@@ -753,10 +797,16 @@ def _find_open_marker_start(text):
     m = _FC_INVOKE_RE.search(text)
     if m:
         starts.append(m.start())
+    if tool_names:
+        _, start_re = _named_args_regexes(tool_names)
+        if start_re is not None:
+            m = start_re.search(text)
+            if m:
+                starts.append(m.start())
     return min(starts) if starts else len(text)
 
 
-def _marker_candidate_start(text):
+def _marker_candidate_start(text, tool_names=None):
     """Start offset of the earliest DSML marker (complete or partial tail).
 
     Everything before this offset is safe to emit as content.
@@ -769,6 +819,12 @@ def _marker_candidate_start(text):
     mf = _FC_START_RE.search(norm)
     if mf and mf.start() < best:
         best = mf.start()
+    if tool_names:
+        _, start_re = _named_args_regexes(tool_names)
+        if start_re is not None:
+            m = start_re.search(norm)
+            if m and m.start() < best:
+                best = m.start()
     for marker in RAW_TOOL_FRAGMENT_MARKERS:
         i = norm.find(marker)
         if i != -1 and i < best:
@@ -791,6 +847,13 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
     # guard, tool-call markup merely *quoted* in ordinary content (e.g.
     # discussing this proxy) is mistaken for a real tool call.
     convert_tools = bool(upstream_req.get("tools"))
+    tool_names = set()
+    for t in (upstream_req.get("tools") or []):
+        if isinstance(t, dict) and isinstance(t.get("function"), dict):
+            n = t["function"].get("name")
+            if isinstance(n, str) and n:
+                tool_names.add(n)
+    tool_names = tool_names or None
 
     req_headers = {"Accept": "text/event-stream"}
     # Forward client auth/UA — secured backends (e.g. DeepSeek API bridges)
@@ -930,7 +993,7 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                     # (dropping any incomplete marker fragment) and pass the
                     # chunk through unchanged.
                     if dsml_mode or held:
-                        safe = _marker_candidate_start(buffer)
+                        safe = _marker_candidate_start(buffer, tool_names)
                         if safe > emitted:
                             for part in emit_slice(emitted, safe):
                                 yield part
@@ -962,9 +1025,9 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                 if text:
                     append_text(text, False, None)
 
-                if not dsml_mode and has_any_dsml_prefix(buffer):
+                if not dsml_mode and has_any_dsml_prefix(buffer, tool_names):
                     dsml_mode = True
-                    safe = _marker_candidate_start(buffer)
+                    safe = _marker_candidate_start(buffer, tool_names)
                     if safe > emitted:
                         for part in emit_slice(emitted, safe):
                             yield part
@@ -972,13 +1035,13 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                     held.clear()
 
                 if dsml_mode:
-                    if has_complete_raw_tool_block(buffer):
-                        idx = _find_open_marker_start(buffer)
+                    if has_complete_raw_tool_block(buffer, tool_names):
+                        idx = _find_open_marker_start(buffer, tool_names)
                         if idx > emitted:
                             for part in emit_slice(emitted, idx):
                                 yield part
                         emitted = max(emitted, idx)
-                        tcs = parse_raw_tool_calls(normalize_raw_tool_calls(buffer))
+                        tcs = parse_raw_tool_calls(normalize_raw_tool_calls(buffer), tool_names)
                         if tcs:
                             for tc in build_stream_tool_call_chunks(tcs, chunk_id, model):
                                 yield "data: " + json.dumps(tc) + "\n\n"
@@ -1009,7 +1072,7 @@ async def stream_with_sections(upstream_req, forwarded_for="", auth_header=None,
                 # Marker seen but block never completed: drop only a trailing
                 # incomplete marker fragment; keep all other text.
                 if _ends_with_partial_marker(buffer):
-                    safe = _marker_candidate_start(buffer)
+                    safe = _marker_candidate_start(buffer, tool_names)
                 else:
                     safe = len(buffer)
                 if safe > emitted:
@@ -1100,8 +1163,16 @@ async def proxy(request: Request):
 
     try:
         result = upstream_resp.json()
+        ns_names = set()
+        for t in ((j or {}).get("tools") or []):
+            if isinstance(t, dict) and isinstance(t.get("function"), dict):
+                n = t["function"].get("name")
+                if isinstance(n, str) and n:
+                    ns_names.add(n)
         result = convert_non_streaming_response(
-            result, convert=(j is None) or bool(j.get("tools"))
+            result,
+            convert=(j is None) or bool(j.get("tools")),
+            tool_names=ns_names or None,
         )
         msg = result.get("choices", [{}])[0].get("message", {})
         finish = result.get("choices", [{}])[0].get("finish_reason", "?")
