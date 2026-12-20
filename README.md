@@ -52,6 +52,9 @@ proxied through a catch-all route.
 | Qwen JSON | `<tool_call>` | `{"name": "ls", "arguments": {"path": "."}}` |
 | OpenAI standard | `tool_calls` array | Passed through unchanged |
 
+See [docs/dsml.md](docs/dsml.md) for the DSML syntax, its degraded variants
+seen in the wild, and the official DeepSeek references.
+
 ## Features
 
 - **DeepSeek DSML** — detects and converts `<name>/<parameters>` and `<invoke>/<parameter>` formats, plus DeepSeek V4 variants (double bars, `calls` tag, whitespace after the bar, curly quotes in attributes, extra attributes on `invoke`)
