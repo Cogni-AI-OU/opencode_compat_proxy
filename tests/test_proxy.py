@@ -743,3 +743,45 @@ def test_sanitize_degenerate_repetition_history():
     proxy._sanitize_degenerate_repetition_history(payload)
     assert payload['messages'][0]['reasoning_content'] == 'thought'
     assert payload['messages'][1]['content'][0]['text'] == 'ans'
+
+
+def test_parse_dsml_missing_leading_bar():
+    # Mirrors a real leaked block: the DSML open tag lost its leading bar
+    # (<DSML| calls>) and was preceded by a stray '<terminal' fragment.
+    text = (
+        'Let me check.\n\n<\n\n<terminal\n\n'
+        '<DSML' + BAR + ' calls>\n'
+        '<' + BAR + 'DSML' + BAR + ' invoke name="terminal">\n'
+        '<' + BAR + 'DSML' + BAR
+        + ' parameter name="command" string="true">cd /tmp/project && grep -n -- -c docs/x.md | head -8'
+        + '</' + BAR + 'DSML' + BAR + ' parameter>\n'
+        '<' + BAR + 'DSML' + BAR + ' parameter name="cd">/tmp/project'
+        + '</' + BAR + 'DSML' + BAR + ' parameter>\n'
+        '</' + BAR + 'DSML' + BAR + ' invoke>\n'
+        '</' + BAR + 'DSML' + BAR + ' calls>'
+    )
+    assert proxy.has_complete_raw_tool_block(text)
+    tcs = proxy.parse_raw_tool_calls(proxy.normalize_raw_tool_calls(text))
+    assert tcs[0]['function']['name'] == 'terminal'
+    args = json.loads(tcs[0]['function']['arguments'])
+    assert args['cd'] == '/tmp/project'
+    assert 'grep -n' in args['command']
+
+
+def test_stream_dsml_missing_leading_bar(monkeypatch):
+    lines = [
+        content_line('Let me check.\n\n<\n\n<terminal\n\n<DSML' + BAR + ' calls>\n'),
+        content_line('<' + BAR + 'DSML' + BAR + ' invoke name="terminal">\n'),
+        content_line('<' + BAR + 'DSML' + BAR + ' parameter name="cd">/tmp/project'
+                     + '</' + BAR + 'DSML' + BAR + ' parameter>\n'),
+        content_line('</' + BAR + 'DSML' + BAR + ' invoke>\n'),
+        content_line('</' + BAR + 'DSML' + BAR + ' calls>'),
+    ]
+    req = {'model': 'm', 'tools': TOOLS}
+    out, fake = collect(monkeypatch, lines, req)
+    evs = events(out)
+    assert any('tool_calls' in (c.get('delta') or {})
+               for e in evs if isinstance(e, dict)
+               for c in e.get('choices', []))
+    assert ('<' + BAR + 'DSML') not in content_text(evs)
+    assert evs[-1] == '[DONE]'
